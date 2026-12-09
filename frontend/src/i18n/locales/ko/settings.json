@@ -364,6 +364,8 @@
     "ignoredTagsClearAll": "모두 지우기",
     "ignoredTagsClearTitle": "무시할 태그를 모두 지울까요?",
     "ignoredTagsClearMessage": "무시할 태그({{count}}개)가 모두 제거됩니다. 다시 필요할 수 있다면 먼저 복사하세요.",
+    "tagListShowAll": "모두 보기 ({{count}})",
+    "tagListShowLess": "간략히 보기",
     "sttTitle": "음성 텍스트 변환",
     "sttProvider": "프로바이더",
     "sttWebSpeech": "Web Speech API",
