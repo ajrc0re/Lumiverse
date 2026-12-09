@@ -109,6 +109,12 @@ const FISH_SPECIAL_MARKER_RE = /<\|(?:speaker:\d+|phoneme_start|phoneme_end)\|>/
 
 export interface TtsTextOptions {
   preserveAudioCues?: boolean
+  /**
+   * User-configured tag names whose blocks are never read aloud, contents
+   * included. Each name matches `[[name]]…[[/name]]`, `[name]…[/name]` and
+   * `<name>…</name>`, plus `name:modifier` variants. Compared case-insensitively.
+   */
+  ignoredTags?: readonly string[]
   /** The selected Fish model determines which text controls survive. */
   fishModel?: string
   /** Strip Fish directions when a mixed-provider segment uses another voice. */
@@ -138,6 +144,103 @@ function protectMarkers(text: string, pattern: RegExp) {
       return value
     },
   }
+}
+
+/** Tag names users can list: the same shape the tag sweeps recognize. */
+const TTS_TAG_NAME_RE = /^[a-z][\w-]*$/
+
+/**
+ * Normalize input such as `State`, `[[state]]`, `[/ooc]`, `</ooc>` or
+ * `state:world` to a bare lowercase base tag name. Modifiers are dropped
+ * because the base name already covers every `name:modifier` variant.
+ * Returns null when the input can't be a tag name.
+ */
+export function normalizeTtsIgnoredTagName(input: string): string | null {
+  const name = input.trim()
+    .replace(/^(?:<|\[{1,2})\s*\/?\s*/, '')
+    .replace(/\s*\/?\s*(?:>|\]{1,2})$/, '')
+    .split(':', 1)[0]
+    .toLowerCase()
+  return TTS_TAG_NAME_RE.test(name) ? name : null
+}
+
+/** Normalized, de-duplicated ignored tags; invalid names are dropped. */
+export function normalizeTtsIgnoredTags(tags: unknown): string[] {
+  if (!Array.isArray(tags)) return []
+  const out = new Set<string>()
+  for (const tag of tags) {
+    const name = typeof tag === 'string' ? normalizeTtsIgnoredTagName(tag) : null
+    if (name) out.add(name)
+  }
+  return [...out]
+}
+
+/**
+ * Delimiter styles for ignored tags. Double brackets go first so a
+ * `[name]` match can't eat the inside of `[[name]]` and leave `[` `]` behind.
+ * Bracket tags take no attributes, so prose like `[state of mind]` is not
+ * mistaken for an unclosed `[state]` block.
+ */
+const IGNORED_TAG_STYLES = [
+  { open: String.raw`\[\[`, close: String.raw`\]\]`, attrs: '' },
+  { open: String.raw`\[`, close: String.raw`\]`, attrs: '' },
+  { open: '<', close: '>', attrs: TAG_ATTRIBUTES },
+] as const
+
+/** Optional `:modifier` suffixes, as in `[[state:world]]`. */
+const TAG_MODIFIERS = String.raw`(?::[\w-]+)*`
+
+interface IgnoredTagPatterns {
+  paired: RegExp
+  opening: RegExp
+  closing: RegExp
+}
+
+let ignoredPatternCache: { key: string, patterns: IgnoredTagPatterns[] } | null = null
+
+/** Build (and memoize for the last list seen) the sweeps for one tag list. */
+function ignoredTagPatterns(names: readonly string[]): IgnoredTagPatterns[] {
+  const key = names.join('|')
+  if (ignoredPatternCache?.key === key) return ignoredPatternCache.patterns
+  // Names are validated as `[a-z][\w-]*`, so they need no escaping. The
+  // lookahead keeps `state` from matching `statement`.
+  const name = String.raw`(${key})${TAG_MODIFIERS}(?![\w-])`
+  const patterns = IGNORED_TAG_STYLES.map(({ open, close, attrs }) => {
+    const opener = String.raw`${open}\s*${name}${attrs}\s*${close}`
+    const sameNameOpener = String.raw`${open}\s*\1${TAG_MODIFIERS}(?![\w-])${attrs}\s*${close}`
+    const closer = (base: string) => String.raw`${open}\s*\/\s*${base}${TAG_MODIFIERS}(?![\w-])\s*${close}`
+    return {
+      // Innermost same-name pair first, like PAIRED_TAG_RE.
+      paired: new RegExp(String.raw`${opener}(?:(?!${sameNameOpener})[\s\S])*?${closer(String.raw`\1`)}`, 'gi'),
+      opening: new RegExp(opener, 'i'),
+      closing: new RegExp(closer(`(?:${key})`), 'gi'),
+    }
+  })
+  ignoredPatternCache = { key, patterns }
+  return patterns
+}
+
+/**
+ * Drop every block of an ignored tag, contents included, in all delimiter
+ * styles. An opener left without a closer (a response cut off mid-block)
+ * drops the rest of the message, matching unfinished metadata handling.
+ * Stray closers are dropped on their own.
+ */
+function stripIgnoredTagBlocks(text: string, names: readonly string[]): string {
+  let out = text
+  for (const { paired, opening, closing } of ignoredTagPatterns(names)) {
+    let prev: string
+    let i = 0
+    do {
+      prev = out
+      out = out.replace(paired, ' ')
+      i++
+    } while (out !== prev && i < MAX_SWEEP_ITERATIONS)
+    const unclosed = opening.exec(out)
+    if (unclosed) out = out.slice(0, unclosed.index)
+    out = out.replace(closing, ' ')
+  }
+  return out
 }
 
 function isProse(tag: string): boolean {
@@ -223,6 +326,11 @@ export function sanitizeForTts(text: string, options: TtsTextOptions = {}): stri
   out = out.replace(INLINE_CODE_RE, ' ')
   out = out.replace(HTML_COMMENT_RE, ' ')
   out = out.replace(DOCTYPE_RE, ' ')
+
+  // User-ignored blocks go before any other tag handling, so an ignored name
+  // wins even over a prose tag and bracket blocks never reach the segmenter.
+  const ignoredTags = normalizeTtsIgnoredTags(options.ignoredTags)
+  if (ignoredTags.length) out = stripIgnoredTagBlocks(out, ignoredTags)
 
   // Drama's paired delivery/language tags contain spoken prose. Protect their
   // markers for Drama and unwrap them for other voices before metadata sweeps.
