@@ -59,6 +59,31 @@ beforeEach(async () => {
 });
 afterEach(closeDatabase);
 
+test("chat lorebook selection merges one owned attachment at a time and prunes detached entry state", async () => {
+  const first = worldBooks.createWorldBook("owner", { name: "Forest" });
+  const second = worldBooks.createWorldBook("owner", { name: "City" });
+  const foreign = worldBooks.createWorldBook("other", { name: "Private" });
+  const entry = worldBooks.createEntry("owner", first.id, { content: "Forest" })!;
+  const set = (book: string, attached: unknown, chat = "chat") => app.request(`/chats/${chat}/world-books/${book}`, {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ attached }),
+  });
+  expect((await set(first.id, "true")).status).toBe(400);
+  expect((await set(foreign.id, true)).status).toBe(404);
+  expect((await set(first.id, true, "other-chat")).status).toBe(404);
+  const results = await Promise.all([set(first.id, true), set(second.id, true)]);
+  expect(results.map(r => r.status)).toEqual([200, 200]);
+  const repeated = await (await set(first.id, true)).json();
+  expect(repeated.metadata.chat_world_book_ids.sort()).toEqual([first.id, second.id].sort());
+  getDb().query("UPDATE chats SET metadata = ? WHERE id = 'chat'").run(JSON.stringify({
+    ...repeated.metadata, wi_state: { [entry.uid]: { sticky: 2 } }, unrelated: "kept",
+  }));
+  const removed = await (await set(first.id, false)).json();
+  expect(removed.metadata).toMatchObject({ chat_world_book_ids: [second.id], unrelated: "kept" });
+  expect(removed.metadata.wi_state?.[entry.uid]).toBeUndefined();
+  expect((await (await set(first.id, false)).json()).metadata.chat_world_book_ids).toEqual([second.id]);
+  expect((await (await app.request("/chats/second-chat?messages=false")).json()).metadata).toEqual({});
+});
+
 describe("chat open and cursor history", () => {
   test("one bounded open returns fresh group members and light swipes, keeping legacy routes", async () => {
     const db = getDb();
@@ -92,7 +117,11 @@ describe("chat open and cursor history", () => {
   });
 
   test("boundaries are validated and all reads stay owner scoped", async () => {
-    for (const path of ["open", "messages?beforeIndex=5&beforeId=m5"]) {
+    expect(await (await app.request("/chats/chat/messages/m5/position")).json()).toEqual({ index_in_chat: 5 });
+    expect((await app.request("/chats/chat/messages/second-message/position")).status).toBe(404);
+    insertMessage("injection", 11, "chat", { _loom_inject: true });
+    expect((await app.request("/chats/chat/messages/injection/position")).status).toBe(404);
+    for (const path of ["open", "messages?beforeIndex=5&beforeId=m5", "messages/foreign-message/position"]) {
       expect((await app.request(`/chats/other-chat/${path}`)).status).toBe(404);
       expect((await app.request(`/chats/missing/${path}`)).status).toBe(404);
     }

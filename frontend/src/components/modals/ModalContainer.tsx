@@ -1,21 +1,22 @@
-import { useEffect, useState, Suspense, lazy, type ComponentType } from 'react'
+import { useEffect, useState, Suspense, lazy, type ComponentType, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useStore } from '@/store'
 import ConfirmationModal from '@/components/shared/ConfirmationModal'
+import { ModalShell } from '@/components/shared/ModalShell'
 import PermissionRequestModal from './PermissionRequestModal'
 
 // Each dialog owns its loading boundary so opening one never hides an
 // already mounted settings editor or permission/confirmation dialog.
-function deferredModal<P extends object>(load: () => Promise<{ default: ComponentType<P> }>) {
+function deferredModal<P extends object>(load: () => Promise<{ default: ComponentType<P> }>, fallback: ReactNode = null) {
   const Component = lazy(load)
   return function DeferredModal(props: P) {
-    return <Suspense fallback={null}><Component {...props} /></Suspense>
+    return <Suspense fallback={fallback}><Component {...props} /></Suspense>
   }
 }
 
 const SettingsModal = deferredModal(() => import('./SettingsModal'))
 const GreetingPickerModal = deferredModal(() => import('./GreetingPickerModal'))
-const WorldBookEditorModal = deferredModal(() => import('./WorldBookEditorModal'))
+const WorldBookEditorModal = deferredModal(() => import('./WorldBookEditorModal'), <WorldBookEditorLoading />)
 const LumiaEditorModal = deferredModal(() => import('@/components/panels/creator-workshop/LumiaEditorModal'))
 const LoomEditorModal = deferredModal(() => import('@/components/panels/creator-workshop/LoomEditorModal'))
 const ToolEditorModal = deferredModal(() => import('@/components/panels/creator-workshop/ToolEditorModal'))
@@ -25,6 +26,7 @@ const GroupChatCreatorModal = deferredModal(() => import('./GroupChatCreatorModa
 const AddGroupMemberModal = deferredModal(() => import('@/components/chat/AddGroupMemberModal'))
 const MemberVoiceModal = deferredModal(() => import('./MemberVoiceModal'))
 const ManageChatsModal = deferredModal(() => import('./ManageChatsModal'))
+const AllChatsSearchModal = deferredModal(() => import('./AllChatsSearchModal'))
 const ChatPickerModal = deferredModal(() => import('./ChatPickerModal'))
 const MemoryCortexDiagnosticsModal = deferredModal(() => import('./MemoryCortexDiagnosticsModal'))
 const CommandPalette = deferredModal(() => import('./CommandPalette'))
@@ -42,6 +44,13 @@ const HiddenFromHomeModal = deferredModal(() => import('./HiddenFromHomeModal'))
 const WeaverStudio = deferredModal(() => import('@/components/weaver/WeaverStudio').then(module => ({ default: module.WeaverStudio })))
 const CustomCSSModal = deferredModal(() => import('./CustomCSSModal'))
 
+function WorldBookEditorLoading() {
+  const { t } = useTranslation(['modals', 'common'])
+  const closeModal = useStore(s => s.closeModal)
+  return <ModalShell isOpen onClose={closeModal} zIndex={10001} aria-label={t('worldBookEditor.modalTitle')}>
+    <div role="status" style={{ padding: 16 }}>{t('common:actions.loading')}</div>
+  </ModalShell>
+}
 
 export default function ModalContainer() {
   const { t } = useTranslation('modals')
@@ -59,6 +68,7 @@ export default function ModalContainer() {
     return () => window.removeEventListener('spindle:open-settings', handler)
   }, [])
 
+  const userId = useStore(s => s.user?.id)
   const activeModal = useStore((s) => s.activeModal)
   const modalProps = useStore((s) => s.modalProps)
   const closeModal = useStore((s) => s.closeModal)
@@ -119,14 +129,16 @@ export default function ModalContainer() {
       {activeModal === 'groupChatCreator' && <GroupChatCreatorModal />}
       {activeModal === 'addGroupMember' && modalProps.chatId && <AddGroupMemberModal />}
       {activeModal === 'memberVoice' && modalProps.chatId && modalProps.characterId && <MemberVoiceModal />}
-      {activeModal === 'manageChats' && <ManageChatsModal />}
+      {activeModal === 'manageChats' && <ManageChatsModal key={JSON.stringify([userId, modalProps.characterId, modalProps.groupCharacterIds])} />}
       {activeModal === 'hiddenFromHome' && <HiddenFromHomeModal />}
+      {activeModal === 'allChatsSearch' && <AllChatsSearchModal key={userId} initialQuery={modalProps.query}
+        onSelect={(chatId, messageId, query) => { modalProps.onSelect?.(chatId, messageId, query); closeModal() }} onClose={closeModal} />}
       {activeModal === 'chatPicker' && modalProps.characterId && modalProps.characterName && (
-        <ChatPickerModal
+        <ChatPickerModal key={JSON.stringify([userId, modalProps.characterId])}
           characterId={modalProps.characterId}
           characterName={modalProps.characterName}
-          onSelect={(chatId) => {
-            modalProps.onSelect?.(chatId)
+          onSelect={(chatId, messageId, query) => {
+            modalProps.onSelect?.(chatId, messageId, query)
             closeModal()
           }}
           onDismiss={closeModal}

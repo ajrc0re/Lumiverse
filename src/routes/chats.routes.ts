@@ -1,10 +1,18 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { HistoryReadError, readChatHistory } from "../services/chat-history.service";
+import type { HistoryRequest } from "../db/chat-history-search";
+import type { ChatHistoryScope } from "../shared/chat-history-search";
 import { getDb } from "../db/connection";
+import { searchableMessageText } from "../db/searchable-message";
 import { remapSwipeVariableOwnerWithDb } from "../db/swipe-variable-state";
 import * as svc from "../services/chats.service";
 import * as personasSvc from "../services/personas.service";
 import * as charactersSvc from "../services/characters.service";
 import * as regexScriptsSvc from "../services/regex-scripts.service";
+import * as settingsSvc from "../services/settings.service";
+import { listLorebookSummariesById } from "../services/world-books.service";
+import { collectWorldInfoBookAttachments, resolveWorldInfoCharactersForChat } from "../services/world-info-sources.service";
+import { isTemporaryChatMetadata } from "../types/chat";
 import * as managerSvc from "../spindle/manager.service";
 import { pruneOrphanedWiState } from "../services/wi-state-prune.service";
 import { parsePagination } from "../services/pagination";
@@ -207,6 +215,38 @@ app.get("/hidden-from-recent", (c) => {
   return c.json(svc.listHiddenRecentChats(userId));
 });
 
+async function historyResponse(c: Context, request: HistoryRequest) {
+  try {
+    const page = await readChatHistory(request, c.req.raw.signal);
+    c.header("Cache-Control", "private, no-store");
+    return page ? c.json(page) : c.json({ error: "Message no longer available" }, 404);
+  } catch (error) {
+    if (error instanceof HistoryReadError) return c.json({ error: error.message }, error.status);
+    if (c.req.raw.signal.aborted) return c.body(null, 408);
+    throw error;
+  }
+}
+
+app.get("/history-search", async (c) => {
+  const { q, mode, character, members, all, cursor } = c.req.query();
+  const query = q?.trim();
+  if (!query || query.length > 500 || (mode !== "messages" && mode !== "chats") ||
+      [!!character, !!members, all === "true"].filter(Boolean).length !== 1 || (cursor && cursor.length > 4096)) {
+    return c.json({ error: "Invalid search query or scope" }, 400);
+  }
+  let scope: ChatHistoryScope;
+  if (members) {
+    const ids = [...new Set(members.split(",").map(id => id.trim()).filter(Boolean))].sort();
+    if (!ids.length || ids.length > 256) return c.json({ error: "Invalid group members" }, 400);
+    scope = { memberIds: ids };
+  } else scope = character ? { characterId: character } : { all: true };
+  return historyResponse(c, { kind: "search", userId: c.get("userId"), mode, query, scope, cursor });
+});
+
+app.get("/:chatId/history/:messageId", (c) => historyResponse(c, {
+  kind: "window", userId: c.get("userId"), chatId: c.req.param("chatId"), messageId: c.req.param("messageId"),
+}));
+
 app.get("/character-chats/:characterId", (c) => {
   const userId = c.get("userId");
   const characterId = c.req.param("characterId");
@@ -405,6 +445,32 @@ app.put("/:id/persona-addons/:personaId/:addonId", async (c) => {
   const updated = await svc.updateChatAsync(userId, chat.id, { metadata });
   if (!updated) return c.json({ error: "Not found" }, 404);
   return c.json(updated);
+});
+
+app.get("/:id/world-books", async (c) => {
+  const userId = c.get("userId");
+  const chat = await svc.getChatAsync(userId, c.req.param("id"));
+  if (!chat) return c.json({ error: "Not found" }, 404);
+
+  const [characters, persona, globalSetting] = await Promise.all([
+    resolveWorldInfoCharactersForChat(userId, chat, c.req.query("target_character_id")),
+    isTemporaryChatMetadata(chat.metadata) ? null : personasSvc.resolvePersonaOrDefaultAsync(userId, c.req.query("persona_id")),
+    settingsSvc.getSettingAsync(userId, "globalWorldBooks"),
+  ]);
+  const globalIds = Array.isArray(globalSetting?.value) ? globalSetting.value : [];
+  const chatIds = Array.isArray(chat.metadata?.chat_world_book_ids) ? chat.metadata.chat_world_book_ids : [];
+  const attachments = collectWorldInfoBookAttachments(characters, persona, globalIds, chatIds);
+  const books = await listLorebookSummariesById(userId, [...attachments.keys()]);
+  return c.json(books.map(book => ({ ...book, sources: attachments.get(book.id)! })));
+});
+
+app.put("/:id/world-books/:bookId", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.attached !== "boolean") return c.json({ error: "attached must be a boolean" }, 400);
+  const userId = c.get("userId");
+  const result = await svc.setWorldBookAttachmentAsync(userId, c.req.param("id"), c.req.param("bookId"), body.attached);
+  if (!result) return c.json({ error: "Chat or world book not found" }, 404);
+  return c.json(!body.attached && result.changed ? pruneOrphanedWiState(userId, result.chat) : result.chat);
 });
 
 app.get("/:id", async (c) => {
@@ -819,6 +885,14 @@ app.get("/:chatId/messages", async (c) => {
 
   const pagination = parsePagination(c.req.query("limit"), c.req.query("offset"));
   return c.json(svc.listMessages(userId, chatId, pagination, { light }));
+});
+
+app.get("/:chatId/messages/:id/position", (c) => {
+  const row = getDb().query(`SELECT m.index_in_chat FROM messages m JOIN chats c ON c.id=m.chat_id
+    WHERE m.id=? AND c.id=? AND c.user_id=? AND (${searchableMessageText}) IS NOT NULL`)
+    .get(c.req.param("id"), c.req.param("chatId"), c.get("userId"));
+  c.header("Cache-Control", "private, no-store");
+  return row ? c.json(row) : c.json({ error: "Message no longer available" }, 404);
 });
 
 app.get("/:chatId/messages/search", async (c) => {

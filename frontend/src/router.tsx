@@ -1,7 +1,8 @@
 import { lazy, Suspense } from 'react'
 import { Spinner } from './components/shared/Spinner'
-import { createBrowserRouter, Outlet } from 'react-router'
+import { createBrowserRouter, Navigate, Outlet, useLocation, useParams } from 'react-router'
 import App from './App'
+import { chatHistoryPath } from './lib/chatHistoryPath'
 import DesktopPwaTitlebar from './components/shared/DesktopPwaTitlebar'
 import { isDesktopFloatingWidgetWindow } from './lib/desktop-floating-widget'
 import { useStore } from './store'
@@ -16,6 +17,12 @@ const SsoCompletePage = lazy(() => import('./components/auth/SsoCompletePage'))
 const OAuthConsentPage = lazy(() => import('./components/auth/OAuthConsentPage'))
 const StreamDeckHandoffPage = lazy(() => import('./components/StreamDeckHandoffPage'))
 const WidgetCharacterPage = lazy(() => import('./components/WidgetCharacterPage'))
+
+function LegacyMessageLink() {
+  const { chatId, messageId } = useParams()
+  const { state } = useLocation()
+  return <Navigate replace to={chatHistoryPath(chatId!, messageId)} state={state} />
+}
 
 function WindowShell() {
   useCharacterWidgets(useStore(s => s.isAuthenticated ? s.user?.id ?? null : s.isAuthLoading ? undefined : null))
@@ -53,6 +60,7 @@ const routes = [
         children: [
           { index: true, element: <LandingPage /> },
           { path: 'chat/:chatId', element: <ChatView /> },
+          { path: 'chat/:chatId/history/:messageId', element: <LegacyMessageLink /> },
           { path: 'characters', element: <CharacterBrowser /> },
           { path: 'characters/:id', element: <CharacterProfile /> },
           { path: 'widget/character/:id', element: <WidgetCharacterPage /> },

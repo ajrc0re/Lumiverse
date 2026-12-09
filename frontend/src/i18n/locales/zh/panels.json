@@ -1253,8 +1253,8 @@
       "modes": {
         "auto": {
           "name": "自动",
-          "descSingle": "每次生成后运行轻量 sidecar LLM 检测表情。无需开启 Council 模式。",
-          "descMulti": "每次生成后由 sidecar LLM 识别当前角色及其表情。"
+          "descSingle": "每次回复后选择立绘。",
+          "descMulti": "每次回复后识别在场角色，并为每个角色选择立绘。"
         },
         "council": {
           "name": "仅 Council 工具",
@@ -1276,6 +1276,12 @@
       "selectConnectionFirst": "请先选择连接",
       "noModelsReturned": "未返回模型。请手动输入。",
       "selectConnectionProfileFirst": "请先选择连接配置",
+      "useDecisionModel": "使用决策模型选择立绘",
+      "useDecisionModelHint": "根据表情标签和图库说明匹配最新回复。",
+      "decisionConnection": "决策模型连接",
+      "selectDecisionConnection": "选择决策模型连接",
+      "decisionInputLimit": "决策模型输入上限（Token）",
+      "presenceConnection": "用于识别在场角色的 Sidecar 连接",
       "sidecarFallbackHint": "回退到 Council 面板中配置的 sidecar LLM。",
       "messagesToAnalyze": "分析消息数：",
       "defaultExpression": "默认表情：",
@@ -1998,6 +2004,12 @@
     "delete": "删除"
   },
   "spindlePanel": {
+    "applyPermissions": "应用权限",
+    "nativeRunnerPermission": "在此服务器上运行原生程序",
+    "nativeRunnerWarning": "{{name}} 可以使用 Lumiverse 服务器账户的权限运行程序，例如无头浏览器。扩展可以读取或修改文件、访问网络，以及启动其他程序。仅在信任此扩展及其依赖项时授权。撤销权限会停止受管理的会话。已启动的其他程序可能继续独立运行。",
+    "nativeRunnerAcknowledge": "我已了解并允许此扩展运行原生程序",
+    "nativeRunnerAllow": "允许原生程序",
+    "nativeRunnerFirstRunTitle": "在运行 {{name}} 之前检查权限",
     "statusFilter": {
       "label": "筛选已安装的扩展",
       "all": "全部",

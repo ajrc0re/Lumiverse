@@ -1252,8 +1252,8 @@
       "modes": {
         "auto": {
           "name": "Automatico",
-          "descSingle": "Una chiamata LLM sidecar leggera viene eseguita dopo ogni generazione per rilevare l'espressione. Funziona senza la modalità Consiglio.",
-          "descMulti": "Una chiamata LLM sidecar identifica il personaggio attivo e la sua espressione dopo ogni generazione."
+          "descSingle": "Seleziona uno sprite dopo ogni risposta.",
+          "descMulti": "Identifica i personaggi visibili e seleziona uno sprite per ciascuno dopo ogni risposta."
         },
         "council": {
           "name": "Solo strumento Consiglio",
@@ -1275,6 +1275,12 @@
       "selectConnectionFirst": "Seleziona prima una connessione",
       "noModelsReturned": "Nessun modello restituito. Inseriscine uno manualmente.",
       "selectConnectionProfileFirst": "Seleziona prima un profilo di connessione.",
+      "useDecisionModel": "Usa un modello decisionale per gli sprite",
+      "useDecisionModelHint": "Confronta l’ultima risposta con le etichette delle espressioni e le didascalie della galleria.",
+      "decisionConnection": "Connessione decisionale",
+      "selectDecisionConnection": "Seleziona una connessione decisionale",
+      "decisionInputLimit": "Limite di input delle decisioni (token)",
+      "presenceConnection": "Connessione sidecar per rilevare i personaggi presenti",
       "sidecarFallbackHint": "Fa fallback sul LLM sidecar configurato nel pannello Consiglio.",
       "messagesToAnalyze": "Messaggi da analizzare:",
       "defaultExpression": "Espressione predefinita:",
@@ -1999,6 +2005,12 @@
     "delete": "Elimina"
   },
   "spindlePanel": {
+    "applyPermissions": "Applica le autorizzazioni",
+    "nativeRunnerPermission": "Esegui programmi nativi su questo server",
+    "nativeRunnerWarning": "{{name}} può eseguire programmi, come un browser senza interfaccia grafica, con gli stessi privilegi dell’account del server Lumiverse. L’estensione può leggere o modificare file, accedere alla rete e avviare altri programmi. Consenti questa operazione solo se ti fidi dell’estensione e delle sue dipendenze. La revoca termina le sessioni gestite. I programmi già avviati possono continuare a funzionare autonomamente.",
+    "nativeRunnerAcknowledge": "Ho capito e autorizzo i programmi nativi per questa estensione",
+    "nativeRunnerAllow": "Consenti programmi nativi",
+    "nativeRunnerFirstRunTitle": "Controlla le autorizzazioni prima di avviare {{name}}",
     "statusFilter": {
       "label": "Filtra le estensioni installate",
       "all": "Tutte",

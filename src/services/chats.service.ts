@@ -1,3 +1,5 @@
+import { searchableMessageText } from "../db/searchable-message";
+import { groupMembershipPredicate, safeChatMetadata } from "../db/chat-history-scope";
 import { uuidv4 } from "../utils/uuid";
 import { isDeepStrictEqual } from "node:util";
 import { mutateChatWithDb, rowToChat, parseMetadataObject, type ChatUpdateResult, type ChatMetadataMergeOptions } from "../db/chat-operations";
@@ -1096,13 +1098,13 @@ export function listChatSummaries(userId: string, characterId: string): ChatSumm
       c.created_at,
       c.updated_at,
       (SELECT COUNT(*) FROM messages WHERE chat_id = c.id) as message_count,
-      json_extract(c.metadata, '$.multiplayer') as multiplayer,
+      json_extract(${safeChatMetadata}, '$.multiplayer') as multiplayer,
       (SELECT substr(content, 1, 280) FROM messages
          WHERE chat_id = c.id
          ORDER BY index_in_chat DESC LIMIT 1) as last_message_preview
     FROM chats c
     WHERE c.user_id = ? AND c.character_id = ?
-      AND COALESCE(json_extract(c.metadata, '$.group'), 0) != 1
+      AND COALESCE(json_extract(${safeChatMetadata}, '$.group'), 0) != 1
     ORDER BY c.updated_at DESC
   `).all(userId, characterId) as any[];
 
@@ -1129,9 +1131,9 @@ export function listChatSummaries(userId: string, characterId: string): ChatSumm
  */
 export function deleteAllChatsForCharacter(userId: string, characterId: string): number {
   const rows = getDb().query(`
-    SELECT id FROM chats
-    WHERE user_id = ? AND character_id = ?
-      AND COALESCE(json_extract(metadata, '$.group'), 0) != 1
+    SELECT c.id FROM chats c
+    WHERE c.user_id = ? AND c.character_id = ?
+      AND COALESCE(json_extract(${safeChatMetadata}, '$.group'), 0) != 1
   `).all(userId, characterId) as { id: string }[];
 
   let deleted = 0;
@@ -1154,7 +1156,7 @@ export function listGroupChatSummaries(userId: string, characterIds?: string[]):
       c.created_at,
       c.updated_at,
       (SELECT COUNT(*) FROM messages WHERE chat_id = c.id) as message_count,
-      json_extract(c.metadata, '$.multiplayer') as multiplayer,
+      json_extract(${safeChatMetadata}, '$.multiplayer') as multiplayer,
       (SELECT substr(content, 1, 280) FROM messages
          WHERE chat_id = c.id
          ORDER BY index_in_chat DESC LIMIT 1) as last_message_preview
@@ -1165,19 +1167,14 @@ export function listGroupChatSummaries(userId: string, characterIds?: string[]):
     ? db.query(`
         ${selectClause}
         WHERE c.user_id = ?
-          AND json_extract(c.metadata, '$.group') = 1
-          AND json_array_length(c.metadata, '$.character_ids') = ?
-          AND NOT EXISTS (
-            SELECT 1
-            FROM json_each(c.metadata, '$.character_ids') AS member
-            WHERE member.value NOT IN (${normalizedIds.map(() => "?").join(", ")})
-          )
+          AND json_extract(${safeChatMetadata}, '$.group') = 1
+          AND ${groupMembershipPredicate(normalizedIds.length)}
         ORDER BY c.updated_at DESC
       `).all(userId, normalizedIds.length, ...normalizedIds) as any[]
     : db.query(`
         ${selectClause}
         WHERE c.user_id = ?
-          AND json_extract(c.metadata, '$.group') = 1
+          AND json_extract(${safeChatMetadata}, '$.group') = 1
         ORDER BY c.updated_at DESC
       `).all(userId) as any[];
 
@@ -2275,37 +2272,6 @@ export async function listMessagesBefore(
 
 const CHAT_FIND_MAX_RESULTS = 10_000;
 
-function visibleMessageTextForSearch(row: { content?: unknown; swipes?: unknown; swipe_id?: unknown }): string {
-  let swipes: unknown[] | null = null;
-  try {
-    const parsed = typeof row.swipes === "string" ? JSON.parse(row.swipes) : row.swipes;
-    if (Array.isArray(parsed)) swipes = parsed;
-  } catch {
-    // Fall back to content below. Legacy and partially-written rows can carry
-    // malformed swipe JSON, but their active content is still searchable.
-  }
-
-  const swipeId = typeof row.swipe_id === "number" && Number.isInteger(row.swipe_id)
-    ? row.swipe_id
-    : 0;
-  const activeSwipe = swipes?.[swipeId];
-  return typeof activeSwipe === "string"
-    ? activeSwipe
-    : typeof row.content === "string"
-      ? row.content
-      : "";
-}
-
-function isLoomInjectedMessageForSearch(extra: unknown): boolean {
-  try {
-    const parsed = typeof extra === "string" ? JSON.parse(extra) : extra;
-    return !!parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      && !!(parsed as Record<string, unknown>)._loom_inject;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Find visible, active-swipe message text without loading the whole chat into
  * the browser. The response includes a stable persisted offset so the
@@ -2319,38 +2285,28 @@ export function searchMessages(userId: string, chatId: string, query: string): C
 
   const rows = getDb()
     .query(`
-      SELECT m.id, m.index_in_chat, m.content, m.swipes, m.swipe_id, m.extra
+      SELECT m.id, m.index_in_chat, ${searchableMessageText} AS text
       FROM messages m
       JOIN chats c ON m.chat_id = c.id
       WHERE m.chat_id = ? AND c.user_id = ?
       ORDER BY m.index_in_chat ASC
     `)
-    .all(chatId, userId) as Array<{
-      id: string;
-      index_in_chat: number;
-      content: string;
-      swipes: string;
-      swipe_id: number;
-      extra: string;
-    }>;
+    .iterate(chatId, userId) as Iterable<{ id: string; index_in_chat: number; text: string | null }>;
 
   const data: ChatMessageSearchResult["data"] = [];
   let total = 0;
-
-  rows.forEach((row, offset) => {
-    if (isLoomInjectedMessageForSearch(row.extra)) return;
-    if (!visibleMessageTextForSearch(row).toLocaleLowerCase().includes(needle)) return;
-
-    total += 1;
-    if (data.length < CHAT_FIND_MAX_RESULTS) {
-      data.push({ id: row.id, index_in_chat: row.index_in_chat, offset });
-    }
-  });
+  let messageTotal = 0;
+  for (const row of rows) {
+    const offset = messageTotal++;
+    if (!row.text?.toLocaleLowerCase().includes(needle)) continue;
+    total++;
+    if (data.length < CHAT_FIND_MAX_RESULTS) data.push({ id: row.id, index_in_chat: row.index_in_chat, offset });
+  }
 
   return {
     data,
     total,
-    message_total: rows.length,
+    message_total: messageTotal,
     truncated: total > data.length,
   };
 }
@@ -4551,7 +4507,7 @@ async function finalizeStagedMessageChunks(userId: string, chatId: string, messa
 
 async function updateChatChunks(userId: string, chatId: string, newMessage: Message): Promise<void> {
   // A staged reply has no text yet; updateMessage chunks it when it is finalized.
-  if (!newMessage.is_user && !newMessage.content) return;
+  if (newMessage.extra?.hidden === true || (!newMessage.is_user && !newMessage.content)) return;
   if (!embeddingsSvc.isChatMemoryVectorizationEnabled(userId)) return;
 
   const chat = getChat(userId, chatId);
@@ -4589,16 +4545,26 @@ async function updateChatChunks(userId: string, chatId: string, newMessage: Mess
   await scheduleChunkCortex(userId, chatId, chunkId);
 }
 
-async function scheduleChunkCortex(userId: string, chatId: string, chunkId: string): Promise<void> {
+function markCortexStartupPending(userId: string, chatId: string): void {
+  // Keep track of the deferred opening across restarts and chunk rebuilds.
+  getDb().query(`UPDATE chats SET metadata = json_set(metadata, '$.cortex_startup_pending', json('true'))
+    WHERE id = ? AND user_id = ? AND json_type(metadata, '$.cortex_startup_pending') IS NOT 'true'`).run(chatId, userId);
+}
+
+async function scheduleChunkCortex(userId: string, chatId: string, chunkId?: string): Promise<void> {
   // Memory Cortex: process chunk for entity extraction, salience scoring, etc.
   // Runs async and never blocks the main flow.
   try {
     const chat = getChat(userId, chatId);
-    const characterId = chat?.character_id ?? null;
-    const chunk = getDb().query("SELECT * FROM chat_chunks WHERE id = ?").get(chunkId) as any;
-    if (chunk) {
+    if (chat && (chunkId || chat.metadata?.cortex_startup_pending === true)) {
+      const characterId = chat.character_id;
       const cortexConfig = memoryCortex.getCortexConfig(userId);
-      if (!memoryCortex.isCortexEnabledForChat(cortexConfig, chat?.metadata)) return;
+      if (!memoryCortex.isCortexEnabledForChat(cortexConfig, chat.metadata)) return;
+      if (!embeddingsSvc.isChatMemoryVectorizationEnabled(userId)) return;
+      if (!memoryCortex.hasCortexStartupMessages(chatId, cortexConfig.startupMessageLag)) {
+        if (chat.metadata?.cortex_startup_pending !== true) markCortexStartupPending(userId, chatId);
+        return;
+      }
 
       const characterNames: string[] = [];
       const aliasMaps: Map<string, string>[] = [];
@@ -4666,30 +4632,45 @@ async function scheduleChunkCortex(userId: string, chatId: string, chunkId: stri
           })
         : undefined;
 
-      const chunkPayload = {
-        chunkId: chunk.id,
-        chatId,
-        userId,
-        characterId,
-        content: chunk.content,
-        messageIds: JSON.parse(chunk.message_ids || "[]"),
-        startMessageIndex: 0,
-        endMessageIndex: 0,
-        createdAt: chunk.created_at,
-      };
-
       // Kick the cortex pass onto the next macrotask so chat creation and
       // MESSAGE_SENT delivery complete before CPU-bound heuristics begin.
-      setTimeout(() => {
-        memoryCortex.scheduleProcessChunk(
-          chunkPayload,
-          characterNames,
-          generateRawFn,
-          sidecarConnectionId,
-          descriptionAliases.size > 0 ? descriptionAliases : undefined,
-        ).catch(err => {
+      setTimeout(async () => {
+        try {
+          const db = getDb();
+          const catchUp = getChat(userId, chatId)?.metadata?.cortex_startup_pending === true;
+          const chunks = (catchUp
+            ? db.query(`SELECT * FROM chat_chunks WHERE chat_id = ? AND (cortex_warmup_signature IS NULL OR id = ?)
+                ORDER BY message_range_start IS NULL, message_range_start, message_range_end, id`).all(chatId, chunkId ?? null)
+            : db.query("SELECT * FROM chat_chunks WHERE chat_id = ? AND id = ?").all(chatId, chunkId ?? null)
+          ).map(rowToChatChunk);
+          const results = await Promise.allSettled(chunks.map((chunk) => memoryCortex.scheduleProcessChunk({
+            chunkId: chunk.id,
+            chatId,
+            userId,
+            characterId,
+            content: chunk.content,
+            messageIds: chunk.message_ids,
+            startMessageIndex: chunk.message_range_start ?? 0,
+            endMessageIndex: chunk.message_range_end ?? 0,
+            createdAt: chunk.created_at,
+          }, characterNames, generateRawFn, sidecarConnectionId, descriptionAliases.size > 0 ? descriptionAliases : undefined)));
+          for (const result of results) {
+            if (result.status === "rejected") console.warn("[chats] Memory cortex processing failed:", result.reason);
+          }
+
+          if (results.some((result) => result.status === "fulfilled" && result.value.reason === "cortex_startup_lag")) {
+            markCortexStartupPending(userId, chatId);
+          }
+          // Keep the opening pending if an intervening edit replaces queued
+          // chunks. Provider errors count as attempts and use normal retry policy.
+          if (catchUp && chunks.length > 0 && results.every((result) => result.status === "rejected"
+            || result.value.status === "completed" || result.value.reason === "already_warm")) {
+            db.query(`UPDATE chats SET metadata = json_remove(metadata, '$.cortex_startup_pending')
+              WHERE id = ? AND user_id = ?`).run(chatId, userId);
+          }
+        } catch (err) {
           console.warn("[chats] Memory cortex processing failed:", err);
-        });
+        }
       }, 0);
     }
   } catch (err) {
@@ -4931,6 +4912,8 @@ async function drainChatChunkRebuilds(
           await _rebuildChatChunksBody(userId, chatId);
         } else {
           await _rebuildChatChunksFromBody(userId, chatId, scope.messageIndex);
+          // Revealing or inserting a message can also end the startup wait.
+          await scheduleChunkCortex(userId, chatId);
         }
       },
     });
@@ -5247,4 +5230,13 @@ export async function mergeChatMetadataAsync(userId: string, id: string, partial
 export async function removeGroupMemberAsync(userId: string, chatId: string, characterId: string): Promise<Chat | null> {
   const result = await executeDatabaseOperation<ChatUpdateResult | null>({ kind: "chat-mutation", mutation: { action: "remove-group-member", userId, id: chatId, characterId } });
   return finishChatUpdate(userId, chatId, result);
+}
+
+export async function setWorldBookAttachmentAsync(userId: string, chatId: string, bookId: string, attached: boolean) {
+  const result = await executeDatabaseOperation<ChatUpdateResult | null>({
+    kind: "chat-mutation", mutation: { action: "set-world-book-attachment", userId, id: chatId, bookId, attached },
+  });
+  if (!result) return null;
+  finishChatUpdate(userId, chatId, result);
+  return { chat: result.after, changed: result.changed };
 }
