@@ -345,6 +345,8 @@
     "ignoredTagsClearAll": "すべてクリア",
     "ignoredTagsClearTitle": "無視するタグをすべてクリアしますか？",
     "ignoredTagsClearMessage": "無視するタグ ({{count}} 件) がすべて削除されます。後で使う可能性がある場合は、先にコピーしてください。",
+    "tagListShowAll": "すべて表示 ({{count}})",
+    "tagListShowLess": "表示を減らす",
     "sttTitle": "音声からテキストへの変換",
     "sttProvider": "供給者",
     "sttWebSpeech": "ウェブスピーチAPI",
