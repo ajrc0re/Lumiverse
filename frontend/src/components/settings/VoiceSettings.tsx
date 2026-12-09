@@ -15,12 +15,14 @@ import { Toggle } from '@/components/shared/Toggle'
 import ConnectionSelect from '@/components/shared/ConnectionSelect'
 import VoicePicker from '@/components/shared/VoicePicker'
 import TtsIgnoredTagsSetting from './TtsIgnoredTagsSetting'
+import TtsSpokenTagsSetting from './TtsSpokenTagsSetting'
 import { speak, speakSegments, stop, setTTSVolume, setTTSSpeed, isSpeaking } from '@/lib/ttsAudio'
 import { formatTtsConnectionVoiceLabel } from '@/lib/qwenTts'
 import { synthesizeTtsSegments } from '@/lib/ttsSynthesis'
 import { resolveTtsConnectionId } from '@/lib/voiceResolution'
 import { isWebSpeechAvailable } from '@/lib/sttEngine'
 import { normalizeTtsIgnoredTags } from '@/lib/speechDetection'
+import { normalizeTtsProseTags } from '@/lib/speechDetection'
 import { hasIOSNativeBridge } from '@/lib/ios-native'
 import { getWhistleUnavailableReason, isWhistleAvailable, whistleLanguage } from '@/lib/whistle/config'
 import { whistleClient } from '@/lib/whistle/client'
@@ -451,6 +453,11 @@ export default function VoiceSettings() {
             <option value="skip">{t('voice.detSkip')}</option>
           </select>
         </div>
+
+        <TtsSpokenTagsSetting
+          tags={normalizeTtsProseTags(voiceSettings.ttsProseTags)}
+          onChange={(ttsProseTags) => setVoiceSettings({ ttsProseTags })}
+        />
 
         <TtsIgnoredTagsSetting
           tags={normalizeTtsIgnoredTags(voiceSettings.ttsIgnoredTags)}

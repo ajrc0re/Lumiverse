@@ -1901,6 +1901,11 @@ export interface VoiceSettings {
   ttsVolume: number
   speechDetectionRules: SpeechDetectionRules
   /**
+   * Custom tag names whose contents TTS reads aloud, on top of the built-in
+   * prose tags. Optional because settings saved before it existed lack it.
+   */
+  ttsProseTags?: string[]
+  /**
    * Tag names whose blocks TTS never reads, contents included, in `[[tag]]`,
    * `[tag]` or `<tag>` form. Optional because settings saved before it existed lack it.
    */

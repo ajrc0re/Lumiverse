@@ -158,7 +158,7 @@
   color: var(--lumiverse-primary);
 }
 
-/* ── Ignored tags ──────────────────────────────────────────────────── */
+/* ── Tag lists (spoken and ignored TTS tags) ─────────────────────── */
 
 .tagInputRow {
   display: flex;
