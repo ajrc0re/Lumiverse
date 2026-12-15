@@ -178,6 +178,53 @@ afterEach(async () => {
 })
 
 describe('MessageContent display readiness', () => {
+  test('renders raw while the owner is unavailable and ignores a replaced resolver’s completion', async () => {
+    const previous = useStore.getState()
+    const stale = Promise.withResolvers<{ content: string }>()
+    const selected = {
+      ready: () => true,
+      resolveBody: () => stale.promise,
+      resolveTemplates: async () => null,
+      applyScripts: async () => null,
+    }
+    const other = registerDisplayResolver('another-owner', {
+      ...selected, resolveBody: async () => ({ content: 'Unrelated output' }),
+    })
+    useStore.setState({ activeChatId: 'resolver-change', activeChatDisplayOwner: 'selected-owner', messages: [], regexScripts: [] })
+    let first: (() => void) | undefined
+    let latest: (() => void) | undefined
+    try {
+      await act(async () => {
+        root?.render(<MessageContent content="Original text" chatId="resolver-change" messageId="resolver-message" isUser={false} userName="Reader" />)
+      })
+      await flushLayout()
+      expect(host.textContent).toContain('Original text')
+
+      await act(async () => { first = registerDisplayResolver('selected-owner', selected) })
+      await flushLayout()
+      await act(async () => {
+        latest = registerDisplayResolver('selected-owner', {
+          ...selected, resolveBody: async () => ({ content: 'Current output' }),
+        })
+        first?.()
+      })
+      await flushLayout()
+      expect(host.textContent).toContain('Current output')
+      await act(async () => { stale.resolve({ content: 'Obsolete output' }) })
+      await flushLayout()
+      expect(host.textContent).toContain('Current output')
+    } finally {
+      await act(async () => {
+        root?.unmount()
+        root = null
+        first?.()
+        latest?.()
+        other()
+        useStore.setState({ activeChatId: previous.activeChatId, activeChatDisplayOwner: previous.activeChatDisplayOwner, messages: previous.messages, regexScripts: previous.regexScripts })
+      })
+    }
+  })
+
   test.each(['Unchanged ordinary text', '<div><style>p{color:purple}</style><p>Unchanged HTML</p></div>'])(
     'notifies the row when processing finishes without changing its content: %s', async content => {
       const previous = useStore.getState()
@@ -221,9 +268,9 @@ describe('MessageContent display readiness', () => {
 })
 
 describe('MessageContent streaming height lock', () => {
-  async function render(isStreaming: boolean) {
+  async function render(isStreaming: boolean, content = 'Streaming text') {
     await act(async () => {
-      root?.render(<MessageContent content="Streaming text" isUser={false} userName="Reader" isStreaming={isStreaming} disableInterceptors />)
+      root?.render(<MessageContent content={content} isUser={false} userName="Reader" isStreaming={isStreaming} disableInterceptors />)
     })
   }
 
@@ -269,6 +316,38 @@ describe('MessageContent streaming height lock', () => {
       for (const observer of resizeObservers) observer.trigger()
       await frames.flush()
       expect(body.style.minHeight).toBe('300px')
+    } finally {
+      await act(async () => { root?.unmount(); root = null })
+      frames.restore()
+    }
+  })
+
+  test('rebases to a newly closed island without dropping the lock for the following prose', async () => {
+    const openWidget = '<section class="widget"><style>.widget { display: grid }</style><p>One</p><p>Two</p>'
+    await render(false)
+    const body = setRenderedBodyHeight(100)
+    const frames = controlFrames()
+    try {
+      await render(true, openWidget)
+      setRenderedBodyHeight(400)
+      for (const observer of resizeObservers) observer.trigger()
+      await frames.flush()
+      expect(body.style.minHeight).toBe('400px')
+
+      setRenderedBodyHeight(460)
+      for (const observer of resizeObservers) observer.trigger()
+      setRenderedBodyHeight(140)
+      const closedWidget = `${openWidget}</section>`
+      await render(true, `${closedWidget}\n\nMore prose`)
+      expect(host.querySelector('[data-lumiverse-html-island]')?.shadowRoot?.querySelector('.widget')).not.toBeNull()
+      await frames.flush()
+      expect(body.style.minHeight).toBe('140px')
+
+      setRenderedBodyHeight(110)
+      await render(true, `${closedWidget}\n\nMore prose after closing the widget`)
+      for (const observer of resizeObservers) observer.trigger()
+      await frames.flush()
+      expect(body.style.minHeight).toBe('140px')
     } finally {
       await act(async () => { root?.unmount(); root = null })
       frames.restore()
@@ -392,12 +471,15 @@ describe('MessageContent inline HTML rendering', () => {
       resolveBody: async () => null, resolveTemplates: async () => null, applyScripts: async () => null }
     useStore.setState({ activeChatId: 'format-chat', activeChatDisplayOwner: 'format-owner' })
     let dispose: (() => void) | undefined
+    let disposeOther: (() => void) | undefined
     try {
       await act(async () => { root?.render(<MessageContent content='Before * padded * after' isUser={false} userName="User" chatId="format-chat" disableInterceptors />) })
       expect(host.querySelector('em')).not.toBeNull()
       await act(async () => { dispose = registerDisplayResolver('format-owner', resolver) })
       expect(host.querySelector('em')).toBeNull()
       expect(host.textContent).toContain('* padded *')
+      await act(async () => { disposeOther = registerDisplayResolver('other-owner', { ...resolver, skipFormattingHealing: false }) })
+      expect(host.querySelector('em')).toBeNull()
       await act(async () => { useStore.setState({ activeChatDisplayOwner: 'other-owner' }) })
       expect(host.querySelector('em')).not.toBeNull()
       await act(async () => { useStore.setState({ activeChatDisplayOwner: 'format-owner' }) })
@@ -405,8 +487,11 @@ describe('MessageContent inline HTML rendering', () => {
       await act(async () => { dispose?.() })
       expect(host.querySelector('em')).not.toBeNull()
     } finally {
-      unregisterDisplayResolver('format-owner')
-      useStore.setState({ activeChatId: null, activeChatDisplayOwner: null })
+      await act(async () => {
+        disposeOther?.()
+        unregisterDisplayResolver('format-owner')
+        useStore.setState({ activeChatId: null, activeChatDisplayOwner: null })
+      })
     }
   })
 

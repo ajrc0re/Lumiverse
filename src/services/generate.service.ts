@@ -4,6 +4,7 @@ import { readVariableValues } from "../utils/variable-checkpoint";
 import { getActiveFrontendSession } from "../spindle/frontend-session";
 import { describeGenerationStop } from "../llm/generation-stop";
 import { omitDisabledPenalties } from "../llm/generation-parameters";
+import { INLINE_TOOL_ROUND_LIMIT_SETTING, isAccountInlineToolRoundLimit } from "../shared/inline-tool-rounds";
 import type { LlmProvider } from "../llm/provider";
 import { eventBus } from "../ws/bus";
 import { EventType } from "../ws/events";
@@ -108,11 +109,14 @@ import {
   detectExpression,
   detectMultiCharacterExpressions,
   getExpressionDetectionSettings,
-  identifyVisibleExpressionCharacters,
   resolveDetectedExpressionLabel,
   type ExpressionDetectionSettings,
 } from "./expression-detection.service";
-import { selectDecisionExpressions, type ExpressionDecisionTarget } from "./expression-decisions.service";
+import {
+  selectDecisionExpressions,
+  selectVisibleDecisionCharacters,
+  type ExpressionDecisionTarget,
+} from "./expression-decisions.service";
 import { getGalleryCaptions } from "./character-gallery.service";
 import {
   hasExpressions,
@@ -176,6 +180,7 @@ import { injectConnectionMetadataFlags } from "./generation/connection-metadata"
 import {
   clearActiveChatGeneration,
   clearActiveChatGenerationById,
+  GenerationIdleTimeoutError,
   getActiveChatGeneration,
   getActiveGeneration,
   registerActiveGeneration,
@@ -891,12 +896,9 @@ function raceWithSignal<T>(
   });
 }
 
-// Max inline tool-call rounds within a single generation (model → tools →
-// model → …). Interleaved-thinking agents can chain many tool calls, so this
-// is tunable; defaults to 3 to preserve historical behaviour.
-const INLINE_TOOL_MAX_ROUNDS = (() => {
-  const raw = Number(process.env.LUMIVERSE_INLINE_TOOL_MAX_ROUNDS);
-  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 3;
+const DEFAULT_INLINE_TOOL_ROUND_LIMIT = (() => {
+  const rounds = Math.floor(Number(process.env.LUMIVERSE_INLINE_TOOL_MAX_ROUNDS));
+  return Number.isSafeInteger(rounds) && rounds >= 1 ? rounds : 3;
 })();
 
 function resolveActivePresetId(userId: string): string | undefined {
@@ -1165,8 +1167,15 @@ async function runPromptPipeline(opts: {
         assemblyResult = await assemblePromptInWorker(assemblyCtx);
       } catch (err: any) {
         if (opts.signal?.aborted || err?.name === "AbortError") throw err;
-        // The worker preserves this error name; a rejected edit is terminal.
-        if (err?.name === EDIT_AND_SEND_CONTEXT_ERROR_NAME) throw err;
+        // The worker preserves these error names; rejected edits and owned
+        // preset evaluation failures are terminal and must not fall back.
+        if (
+          err?.name === EDIT_AND_SEND_CONTEXT_ERROR_NAME ||
+          err?.name === "PresetPromptOwnerError" ||
+          err?.name === "OwnedMacroResultError"
+        ) {
+          throw err;
+        }
         console.warn(
           "[generate] Prompt assembly worker failed; falling back to in-process assembly:",
           err?.message || err,
@@ -3006,7 +3015,9 @@ export async function startGeneration(
 
         // User aborts and extension-requested cancels both emit stop events so
         // the frontend resets its streaming state.
-        if (abortController.signal.aborted || err instanceof GenerationCancelledByExtensionError) {
+        const reason: unknown = abortController.signal.reason;
+        const timeout = reason instanceof GenerationIdleTimeoutError ? reason : undefined;
+        if ((abortController.signal.aborted && !timeout) || err instanceof GenerationCancelledByExtensionError) {
           // Clean up staged message if one was created (sidecar council mode)
           if (stagedMessageId) {
             try {
@@ -3038,8 +3049,9 @@ export async function startGeneration(
 
         abortChatBackground(input.userId, input.chat_id);
 
-        const msg = errorMessage(err);
-        const failure = generationFailurePayload(err, msg, lifecycle.connectionName);
+        const error = timeout ?? err;
+        const msg = errorMessage(error);
+        const failure = generationFailurePayload(error, msg, lifecycle.connectionName);
         pool.errorPool(generationId, msg, failure);
         eventBus.emit(
           EventType.GENERATION_ENDED,
@@ -3734,11 +3746,21 @@ async function runGeneration(
   // Record streaming mode on the pool entry for metrics
   if (poolEntry) poolEntry.wasStreaming = useStreaming;
 
+  // Keep Bun's socket idle timer above the chat watchdog's 30-minute budget
+  // so the generation can report a timeout and save any partial output first.
+  const providerIdleTimeoutMs = 45 * 60_000;
+
   let emittedStopped = false;
   try {
     const inlineMcpTimeoutMs = tools?.length
       ? inlineToolTimeoutMs ?? getCouncilSettings(userId).toolsSettings.timeoutMs
       : 30_000;
+    const accountRoundLimit = tools?.length
+      ? (await settingsSvc.getSettingAsync(userId, INLINE_TOOL_ROUND_LIMIT_SETTING))?.value
+      : null;
+    const toolRoundLimit = isAccountInlineToolRoundLimit(accountRoundLimit)
+      ? accountRoundLimit
+      : DEFAULT_INLINE_TOOL_ROUND_LIMIT;
     let generationMessages = messages;
 
     // Providers that round-trip reasoning across tool calls (DeepSeek thinking
@@ -3751,7 +3773,9 @@ async function runGeneration(
       !!tools?.length && provider.capabilities.interleavedThinking === true;
     let inlineWebSearchUsed = false;
 
-    for (let inlineRound = 0; inlineRound < INLINE_TOOL_MAX_ROUNDS; inlineRound++) {
+    // The budget counts tool execution rounds. The model gets another request
+    // with the results of the last permitted round and its native tool history.
+    for (let inlineRound = 0; inlineRound <= toolRoundLimit; inlineRound++) {
       finishReason = undefined;
       stopDetails = undefined;
       stopSequence = undefined;
@@ -3788,6 +3812,7 @@ async function runGeneration(
           const leasedSignal = withLeaseAbort(signal, lease);
           return useStreaming
             ? provider.generateStream(apiKey, apiUrl, {
+                providerIdleTimeoutMs,
                 onProviderRequest: lifecycle.onProviderRequest,
                 messages: prepareInlineWebSearchMessagesForProvider(generationMessages),
                 model,
@@ -3798,6 +3823,7 @@ async function runGeneration(
               })
             : (async function* () {
                 const result = await provider.generate(apiKey, apiUrl, {
+                  providerIdleTimeoutMs,
                   onProviderRequest: lifecycle.onProviderRequest,
                   messages: prepareInlineWebSearchMessagesForProvider(generationMessages),
                   model,
@@ -3853,6 +3879,7 @@ async function runGeneration(
           const receivedAt = Date.now();
 
           if (signal.aborted) {
+            if (signal.reason instanceof GenerationIdleTimeoutError) throw signal.reason;
             const persisted = await persistPartialContent();
             flushPendingStreamSegments();
             pool.stopPool(generationId);
@@ -3965,6 +3992,13 @@ async function runGeneration(
         });
       }
 
+      if (inlineRound === toolRoundLimit) {
+        if (pendingToolCalls?.length || finishReason === "tool_calls") {
+          throw new Error(`The model requested another tool call after reaching the inline tool round limit (${toolRoundLimit}). You can change Max tool rounds in Settings → MCP Servers.`);
+        }
+        break;
+      }
+
       // This round's freshly-streamed deltas (not the cross-round accumulation).
       const roundContent = fullContent.slice(roundContentStart);
       const roundReasoning = fullReasoning.slice(roundReasoningStart);
@@ -4052,6 +4086,8 @@ async function runGeneration(
           : []),
       ];
     }
+
+    if (signal.reason instanceof GenerationIdleTimeoutError) throw signal.reason;
 
     // Clean exit after abort — the stream may have returned done:true via
     // readWithAbort without ever re-entering the for-await body, so the
@@ -4506,11 +4542,10 @@ async function runGeneration(
       fireExpressionDetection(userId, chatId, lifecycle, messageId).catch(() => {});
     }
   } catch (err: unknown) {
-    // If the stream iterator threw because the abort signal fired (rather than
-    // the in-loop `signal.aborted` branch catching it first), treat this as a
-    // user-initiated stop, not an error. On Bun for Windows the thrown value
-    // may be `null` in this case, which is why errorMessage() is used.
-    if (signal.aborted) {
+    // Inspect the signal because Bun on Windows can throw null on abort.
+    // The watchdog uses a distinct reason so the timeout reaches clients.
+    const timeout = signal.reason instanceof GenerationIdleTimeoutError ? signal.reason : undefined;
+    if (signal.aborted && !timeout) {
       // Skip if the post-loop / in-loop branch already emitted — catches
       // the case where a later .next() race threw AFTER the loop body's
       // STOPPED emission had already fired.
@@ -4543,11 +4578,12 @@ async function runGeneration(
         emittedStopped = true;
       }
     } else {
-      const msg = enrichUnauthenticatedConnectionError(errorMessage(err), err, {
+      const error = timeout ?? err;
+      const msg = enrichUnauthenticatedConnectionError(errorMessage(error), error, {
         apiKey,
         connectionName: lifecycle.connectionName,
       });
-      const failure = generationFailurePayload(err, msg, lifecycle.connectionName);
+      const failure = generationFailurePayload(error, msg, lifecycle.connectionName);
       abortChatBackground(userId, chatId);
       // Socket drops, provider 5xx mid-stream, etc. — persist whatever was
       // already streamed so the user keeps the visible content rather than
@@ -4755,14 +4791,13 @@ async function fireDecisionExpressionDetection(
       && activeSettings.decisionConnectionProfileId === connectionId;
   };
 
+  const decisionInput = {
+    userId, connectionId, recentMessages, signal, maxInputTokens: settings.decisionMaxInputTokens ?? 16_384,
+  };
   if (groups) {
     const names = Object.keys(groups).filter((name) => name !== "_default" && Object.keys(groups[name] ?? {}).length > 0);
     const visible = names.length > 0
-      ? await identifyVisibleExpressionCharacters({
-        userId, chatId, characterId, recentMessages, characterNames: names,
-        connectionId: settings.connectionProfileId, modelOverride: settings.model,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-      }, rawGenerate)
+      ? await selectVisibleDecisionCharacters({ ...decisionInput, characterNames: names })
       : Object.keys(groups._default ?? {}).length > 0 ? ["_default"] : null;
     if (!visible || !stillCurrent()) return;
     if (!visible.length) {
@@ -4776,9 +4811,7 @@ async function fireDecisionExpressionDetection(
       previous: chat.metadata?.multi_character_expressions?.[name],
     }));
     const selections = await selectDecisionExpressions({
-      userId, connectionId, recentMessages, targets, signal,
-      maxInputTokens: settings.decisionMaxInputTokens ?? 16_384,
-      captions: getGalleryCaptions(userId, characterId),
+      ...decisionInput, targets, captions: getGalleryCaptions(userId, characterId),
     });
     if (!stillCurrent()) return;
     const currentGroups = getExpressionGroups(userId, characterId);
@@ -4801,7 +4834,7 @@ async function fireDecisionExpressionDetection(
       ? { label: previousLabel, imageId: config.mappings[previousLabel]! }
       : undefined;
   const [sprite] = await selectDecisionExpressions({
-    userId, connectionId, recentMessages, signal, maxInputTokens: settings.decisionMaxInputTokens ?? 16_384,
+    ...decisionInput,
     targets: [{ name: lifecycle.characterName, mappings: config.mappings, previous, defaultLabel: config.defaultExpression }],
     captions: getGalleryCaptions(userId, characterId),
   });

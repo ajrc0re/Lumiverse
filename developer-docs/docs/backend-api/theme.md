@@ -145,6 +145,8 @@ if (theme.mode === 'dark') {
 | `mode` | `"light" \| "dark"` | Resolved mode — always concrete, never `"system"`. |
 | `accent` | `{ h, s, l }` | Primary accent color in HSL (hue 0–360, saturation 0–100, lightness 0–100). |
 | `enableGlass` | `boolean` | Whether glassmorphic backdrop-filter effects are enabled. |
+| `liquidGlass` | `boolean` | Whether the Liquid Glass refraction layer is active. Requires `enableGlass`. |
+| `floatingChatToolbar` | `boolean` | Whether the chat actions float as a glass pill over the conversation instead of the full-width top dock. Defaults to on. |
 | `radiusScale` | `number` | Border radius multiplier (1.0 = default). |
 | `fontScale` | `number` | Font size multiplier (1.0 = default). |
 | `characterAware` | `boolean` | Whether the theme dynamically adapts to the active character's avatar. |
@@ -154,6 +156,8 @@ if (theme.mode === 'dark') {
 ## `spindle.theme.extractColors(imageId, userId?)`
 
 Extract a color palette from an image stored in Lumiverse's image system. The image is sampled across five regions (top, center, bottom, left, right) plus a full-image dominant and average. This is the same algorithm Lumiverse uses internally for Character Aware theming.
+
+Operator-scoped extensions must pass the image owner's `userId`. User-scoped extensions can read images owned by the installation owner.
 
 ```ts
 // Extract colors from a character's avatar

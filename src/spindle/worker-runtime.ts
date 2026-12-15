@@ -127,8 +127,10 @@ import {
   type FileTransferWorkerMessage,
 } from "lumiverse-spindle-types";
 import type { DryRunResultDTO, GetBreakdownWorkerMessage, SavedBreakdownDTO } from "./generation-contract";
+import type { MacroInterceptorCtx, MacroInterceptorResult } from "./macro-interceptor";
+import type { WorldInfoInterceptorCtxDTO, WorldInfoInterceptorResultDTO } from "./world-info-interceptor";
 import type { ImageReadBinaryMessage } from "./image-binary-contract";
-import type { CharacterGalleryItemDTO, CharacterGalleryWorkerMessage, ConnectionModelDTO, ConnectionModelsWorkerMessage } from "./gallery-models-contract";
+import type { CharacterGalleryItemDTO, CharacterGalleryWorkerMessage, ConnectionModelDTO, ConnectionModelsWorkerMessage, GalleryLinkInput } from "./gallery-models-contract";
 import type { ActivationPatternsMessage, ActivationPatternsOptions, ActivationPatternsResult } from "./activation-patterns-contract";
 import type { DesktopCaptureWorkerMessage, SpindleDesktopAPI, DesktopCaptureDevice, CapturedMediaRef, DesktopCaptureApprovalStatus } from "./desktop-capture-contract";
 import { deserializeWorkerResponseError } from "./worker-response-error";
@@ -136,6 +138,9 @@ import { deriveCharacterOverlay } from "../utils/color-engine";
 import {
   assertValidSharedRpcEndpoint,
   normalizeOwnedSharedRpcEndpoint,
+  SHARED_RPC_ACCOUNT_REQUIRED,
+  SHARED_RPC_POOL_CAPABILITY,
+  type SharedRpcAccountEnvelope,
 } from "./shared-rpc";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRuntimeChannel } from "./runtime-channel";
@@ -304,6 +309,7 @@ type SharedRpcPermissionScope = {
 
 type MacroInvocationState = {
   commit: boolean;
+  ownedPreset?: boolean;
 };
 
 
@@ -329,7 +335,8 @@ type RuntimeWorkerToHost =
   | { type: 'runtime_state_write'; requestId: string; chatId: string; command: import('./runtime-state').RuntimeStateCommand; userId?: string; mutationId?: string }
   | { type: 'register_interceptor'; registrationId: string; priority?: number; match?: InterceptorRegistrationMatchOptions['match']; required?: boolean }
   | { type: 'intercept_result'; requestId: string; registrationId: string; messages: LlmMessageDTO[]; error: string }
-  | WorkerToHost
+  | Exclude<WorkerToHost, { type: import("./cortex-cache-contract").CortexCacheWorkerMessage["type"] }>
+  | import("./cortex-cache-contract").CortexCacheWorkerMessage
   | ImageGenNativeControlWorkerMessage
   | { type: "version_get_commit"; requestId: string }
   | { type: "version_get_branch"; requestId: string }
@@ -504,6 +511,7 @@ type RuntimeWorkerToHost =
       type: "macro_interceptor_result";
       requestId: string;
       result: unknown;
+      error?: string;
     }
   | { type: "register_world_info_interceptor"; priority?: number }
   | {
@@ -632,7 +640,7 @@ type RuntimeHostToWorker =
   | OrganizationHostMessage
   | { type: 'context_handler_abort'; requestId: string; reason: string }
   | { type: 'frontend_message'; payload: unknown; userId: string; frontendSessionId?: string }
-  | Exclude<HostToWorker, { type: 'command_invoked' }>
+  | Exclude<HostToWorker, { type: 'command_invoked' | 'macro_interceptor_request' | 'world_info_interceptor_request' }>
   | { type: 'command_invoked'; commandId: string; context: SpindleCommandContextDTO; userId: string; frontendSessionId?: string }
   | {
       type: "rpc_pool_request";
@@ -650,12 +658,12 @@ type RuntimeHostToWorker =
   | {
       type: "macro_interceptor_request";
       requestId: string;
-      ctx: unknown;
+      ctx: MacroInterceptorCtx;
     }
   | {
       type: "world_info_interceptor_request";
       requestId: string;
-      ctx: unknown;
+      ctx: WorldInfoInterceptorCtxDTO;
     }
   | {
       type: "permission_changed";
@@ -740,7 +748,7 @@ interface RuntimeLumiverseVersionInfo {
   branch: string | null;
 }
 
-type RuntimeSpindleAPI = Omit<SpindleAPI, "presets" | "world_books" | "runtimeState" | "desktop" | "generate" | "images" | "regex_scripts" | "version" | "liveActivities" | "uuid"> & {
+type RuntimeSpindleAPI = Omit<SpindleAPI, "presets" | "world_books" | "runtimeState" | "desktop" | "generate" | "images" | "regex_scripts" | "version" | "liveActivities" | "uuid" | "registerMacroInterceptor" | "registerWorldInfoInterceptor"> & {
   readonly uuid: import("./uuid-contract").SpindleUUIDAPI;
   liveActivities: import("./live-activities-contract").SpindleLiveActivitiesAPI;
   chat: SpindleAPI["chat"] & {
@@ -762,6 +770,7 @@ type RuntimeSpindleAPI = Omit<SpindleAPI, "presets" | "world_books" | "runtimeSt
   };
   characters: SpindleAPI["characters"] & {
     getGallery(characterId: string, userId?: string): Promise<CharacterGalleryItemDTO[]>;
+    addToGallery(characterId: string, input: GalleryLinkInput, userId?: string): Promise<CharacterGalleryItemDTO>;
   };
   connections: SpindleAPI["connections"] & {
     organization: BackendOrganizationAPI;
@@ -833,88 +842,12 @@ type RuntimeSpindleAPI = Omit<SpindleAPI, "presets" | "world_books" | "runtimeSt
     priority?: number
   ): void;
   registerMacroInterceptor(
-    handler: (ctx: {
-      template: string;
-      env: {
-        commit: boolean;
-        names: Record<string, string>;
-        character: Record<string, unknown>;
-        chat: Record<string, unknown>;
-        system: Record<string, unknown>;
-        variables: {
-          local: Record<string, string>;
-          global: Record<string, string>;
-          chat: Record<string, string>;
-        };
-        extra: Record<string, unknown>;
-      };
-      commit: boolean;
-      phase: "prompt" | "display" | "response" | "other";
-      sourceHint?: string;
-      sourceOwner?: { extensionIdentifier: string };
-      userId?: string;
-    }) => Promise<
-      | string
-      | {
-          text: string;
-          touchedVars?: readonly string[];
-          volatile?: boolean;
-        }
-      | void
-    >,
+    handler: (ctx: MacroInterceptorCtx) => Promise<MacroInterceptorResult>,
     priority?: number,
     opts?: { handlesOwnedSources?: boolean }
   ): void;
   registerWorldInfoInterceptor(
-    handler: (ctx: {
-      chatId: string;
-      characterId: string;
-      userId?: string;
-      entries: ReadonlyArray<{
-        id: string;
-        world_book_id: string;
-        comment: string;
-        disabled: boolean;
-        constant: boolean;
-        extensions: Readonly<Record<string, unknown>>;
-        key: readonly string[];
-        keysecondary: readonly string[];
-        position: number;
-        depth: number;
-        priority: number;
-        probability: number;
-        use_probability: boolean;
-        content: string;
-        automation_id: string | null;
-        selective: boolean;
-        selective_logic: number;
-        match_whole_words: boolean;
-        case_sensitive: boolean;
-        use_regex: boolean;
-        prevent_recursion: boolean;
-        exclude_recursion: boolean;
-        delay_until_recursion: boolean;
-        scan_depth: number | null;
-        order_value: number;
-      }>;
-      messages: ReadonlyArray<{
-        id: string;
-        role: "system" | "user" | "assistant";
-        content: string;
-        is_user: boolean;
-        is_greeting: boolean;
-        greeting_index?: number;
-        swipe_id: number;
-        index_in_chat: number;
-      }>;
-      chatTurn: number;
-      chatMetadata: Readonly<Record<string, unknown>>;
-    }) => Promise<{
-      disabled?: readonly string[];
-      enabled?: readonly string[];
-      forced?: readonly string[];
-      mutated?: ReadonlyArray<{ id: string; content?: string }>;
-    } | void>,
+    handler: (ctx: WorldInfoInterceptorCtxDTO) => Promise<WorldInfoInterceptorResultDTO | void>,
     priority?: number
   ): void;
   presets: {
@@ -1149,10 +1082,10 @@ let messageContentProcessorFn:
   | ((ctx: unknown) => Promise<unknown>)
   | null = null;
 let macroInterceptorFn:
-  | ((ctx: unknown) => Promise<unknown>)
+  | Parameters<RuntimeSpindleAPI["registerMacroInterceptor"]>[0]
   | null = null;
 let worldInfoInterceptorFn:
-  | ((ctx: unknown) => Promise<unknown>)
+  | Parameters<RuntimeSpindleAPI["registerWorldInfoInterceptor"]>[0]
   | null = null;
 let oauthCallbackHandler:
   | ((params: Record<string, string>) => Promise<{ html?: string } | void>)
@@ -1166,13 +1099,13 @@ const frontendProcessLifecycleHandlers = new Set<(event: FrontendProcessLifecycl
 const frontendProcessMessageHandlers = new Set<(event: { processId: string; payload: unknown; userId: string }) => void>();
 const backendProcessLifecycleHandlers = new Set<(event: BackendProcessLifecycleEvent) => void>();
 const backendProcessMessageHandlers = new Set<(event: { processId: string; payload: unknown; userId: string }) => void>();
-const sharedRpcHandlers = new Map<
-  string,
-  (ctx: { endpoint: string; requesterExtensionId: string; effectivePermissions: readonly string[] }) => unknown | Promise<unknown>
->();
+type SharedRpcHandler = (ctx: { endpoint: string; requesterExtensionId: string; effectivePermissions: readonly string[] }) => unknown | Promise<unknown>;
+const sharedRpcHandlers = new Map<string, Map<string, SharedRpcHandler>>();
+const sharedRpcAccountScope = new AsyncLocalStorage<{ id: string | null; read: boolean }>();
+let defaultSharedRpcAccountScopeId: string | null | undefined;
 const grantedPermissions = new Set<string>();
 const extensionMacroHandlers = new Map<string, (ctx: unknown) => unknown | Promise<unknown>>();
-const macroInvocationStack: MacroInvocationState[] = [];
+const macroInvocationScope = new AsyncLocalStorage<MacroInvocationState>();
 const sharedRpcPermissionScope = new AsyncLocalStorage<SharedRpcPermissionScope | undefined>();
 
 function isLocalRuntimeEvent(event: string): boolean {
@@ -1185,6 +1118,11 @@ function post(msg: RuntimeWorkerToHost): void {
   const scope = sharedRpcPermissionScope.getStore();
   if (scope) {
     (msg as any).rpcPermissionScopeId = scope.id;
+  }
+  const account = sharedRpcAccountScope.getStore();
+  if (msg.type === "rpc_pool_read" || msg.type === "rpc_pool_sync" || msg.type === "rpc_pool_register_handler"
+    || msg.type === "rpc_pool_unregister" || (msg.type === "frontend_message" && (account?.read || scope))) {
+    (msg as RuntimeWorkerToHost & SharedRpcAccountEnvelope).rpcAccountScopeId = sharedRpcAccountScopeId();
   }
   channel.send(msg);
 }
@@ -1291,14 +1229,23 @@ function createBackendProcessHandle(info: BackendProcessInfo): {
   };
 }
 
-function getActiveMacroInvocation(): MacroInvocationState | null {
-  return macroInvocationStack.length > 0 ? macroInvocationStack[macroInvocationStack.length - 1]! : null;
-}
-
 function assertMutationAllowed(operation: string): void {
-  if (getActiveMacroInvocation()?.commit === false) {
+  if (macroInvocationScope.getStore()?.commit === false) {
     throw new Error(`${operation} is not allowed during non-committing macro resolution`);
   }
+}
+
+function sharedRpcAccountScopeId(): string | null | undefined {
+  const account = sharedRpcAccountScope.getStore();
+  return account ? account.id : defaultSharedRpcAccountScopeId;
+}
+
+function requireSharedRpcAccountScope(): string {
+  const scopeId = sharedRpcAccountScopeId();
+  if (!scopeId || !hostDescriptor?.capabilities[SHARED_RPC_POOL_CAPABILITY]) {
+    throw new Error(SHARED_RPC_ACCOUNT_REQUIRED);
+  }
+  return scopeId;
 }
 
 /** Build a real AbortError-shaped DOMException so `err.name === "AbortError"` works. */
@@ -3084,6 +3031,11 @@ const spindleApi: RuntimeSpindleAPI = {
       const result = await request({ type: "characters_get_gallery", requestId, characterId, userId });
       return result as CharacterGalleryItemDTO[];
     },
+    async addToGallery(characterId: string, input: GalleryLinkInput, userId?: string): Promise<CharacterGalleryItemDTO> {
+      assertMutationAllowed("spindle.characters.addToGallery()");
+      const requestId = uuidv4();
+      return await request({ type: "characters_add_to_gallery", requestId, characterId, input, userId }) as CharacterGalleryItemDTO;
+    },
     async create(input: CharacterCreateDTO, userId?: string): Promise<CharacterDTO> {
       assertMutationAllowed("spindle.characters.create()");
       const requestId = uuidv4();
@@ -3483,9 +3435,9 @@ const spindleApi: RuntimeSpindleAPI = {
         const result = await request({ type: "memories_query_cortex", requestId, query });
         return result as CortexResultDTO;
       },
-      async getCached(chatId: string): Promise<CortexResultDTO | null> {
+      async getCached(chatId: string, userId?: string): Promise<CortexResultDTO | null> {
         const requestId = uuidv4();
-        const result = await request({ type: "memories_get_cached", requestId, chatId });
+        const result = await request({ type: "memories_get_cached", requestId, chatId, userId });
         return result as CortexResultDTO | null;
       },
       async queryLinked(
@@ -3502,20 +3454,20 @@ const spindleApi: RuntimeSpindleAPI = {
         });
         return result as LinkedCortexResultDTO;
       },
-      async getCachedLinked(chatId: string): Promise<LinkedCortexResultDTO | null> {
+      async getCachedLinked(chatId: string, userId?: string): Promise<LinkedCortexResultDTO | null> {
         const requestId = uuidv4();
-        const result = await request({ type: "memories_get_cached_linked", requestId, chatId });
+        const result = await request({ type: "memories_get_cached_linked", requestId, chatId, userId });
         return result as LinkedCortexResultDTO | null;
       },
-      async invalidateCache(chatId: string): Promise<void> {
+      async invalidateCache(chatId: string, userId?: string): Promise<void> {
         assertMutationAllowed("spindle.memories.cortex.invalidateCache()");
         const requestId = uuidv4();
-        await request({ type: "memories_invalidate_cache", requestId, chatId });
+        await request({ type: "memories_invalidate_cache", requestId, chatId, userId });
       },
-      async invalidateLinkedCache(chatId: string): Promise<void> {
+      async invalidateLinkedCache(chatId: string, userId?: string): Promise<void> {
         assertMutationAllowed("spindle.memories.cortex.invalidateLinkedCache()");
         const requestId = uuidv4();
-        await request({ type: "memories_invalidate_linked_cache", requestId, chatId });
+        await request({ type: "memories_invalidate_linked_cache", requestId, chatId, userId });
       },
     },
 
@@ -4073,6 +4025,7 @@ const spindleApi: RuntimeSpindleAPI = {
 
   rpcPool: {
     sync(endpoint: string, value: unknown, policy?: SharedRpcEndpointPolicy): string {
+      requireSharedRpcAccountScope();
       assertMutationAllowed("spindle.rpcPool.sync()");
       const normalized = normalizeOwnedRpcPoolEndpoint(endpoint);
       post({ type: "rpc_pool_sync", endpoint: normalized, value, policy });
@@ -4080,25 +4033,35 @@ const spindleApi: RuntimeSpindleAPI = {
     },
     handle(
       endpoint: string,
-      handler: (ctx: { endpoint: string; requesterExtensionId: string; effectivePermissions: readonly string[] }) => unknown | Promise<unknown>,
+      handler: SharedRpcHandler,
       policy?: SharedRpcEndpointPolicy,
     ): string {
+      const scopeId = requireSharedRpcAccountScope();
       assertMutationAllowed("spindle.rpcPool.handle()");
       const normalized = normalizeOwnedRpcPoolEndpoint(endpoint);
-      sharedRpcHandlers.set(normalized, handler);
+      let handlers = sharedRpcHandlers.get(scopeId);
+      if (!handlers) {
+        handlers = new Map();
+        sharedRpcHandlers.set(scopeId, handlers);
+      }
+      handlers.set(normalized, handler);
       post({ type: "rpc_pool_register_handler", endpoint: normalized, policy });
       return normalized;
     },
     async read<T = unknown>(endpoint: string): Promise<T> {
+      requireSharedRpcAccountScope();
       const normalized = assertValidSharedRpcEndpoint(endpoint);
+      const account = sharedRpcAccountScope.getStore();
+      if (account) account.read = true;
       const requestId = uuidv4();
       const result = await request({ type: "rpc_pool_read", requestId, endpoint: normalized });
       return result as T;
     },
     unregister(endpoint: string): void {
+      const scopeId = requireSharedRpcAccountScope();
       assertMutationAllowed("spindle.rpcPool.unregister()");
       const normalized = normalizeOwnedRpcPoolEndpoint(endpoint);
-      sharedRpcHandlers.delete(normalized);
+      sharedRpcHandlers.get(scopeId)?.delete(normalized);
       post({ type: "rpc_pool_unregister", endpoint: normalized });
     },
   },
@@ -4215,7 +4178,10 @@ const spindleApi: RuntimeSpindleAPI = {
       options?: { chatId?: string; characterId?: string; userId?: string; commit?: boolean },
     ): Promise<{ text: string; diagnostics: Array<{ message: string; offset: number; length: number }> }> {
       const requestId = uuidv4();
-      const commit = options?.commit ?? getActiveMacroInvocation()?.commit ?? true;
+      const scope = macroInvocationScope.getStore();
+      const commit = scope?.ownedPreset && !scope.commit
+        ? false
+        : options?.commit ?? scope?.commit ?? true;
       const result = await request({
         type: "macros_resolve",
         requestId,
@@ -4308,13 +4274,13 @@ const spindleApi: RuntimeSpindleAPI = {
 
   registerMacroInterceptor(handler, priority?, opts?: { handlesOwnedSources?: boolean }): void {
     assertMutationAllowed("spindle.registerMacroInterceptor()");
-    macroInterceptorFn = handler as (ctx: unknown) => Promise<unknown>;
+    macroInterceptorFn = handler;
     post({ type: "register_macro_interceptor", priority, handlesOwnedSources: opts?.handlesOwnedSources });
   },
 
   registerWorldInfoInterceptor(handler, priority?): void {
     assertMutationAllowed("spindle.registerWorldInfoInterceptor()");
-    worldInfoInterceptorFn = handler as (ctx: unknown) => Promise<unknown>;
+    worldInfoInterceptorFn = handler;
     post({ type: "register_world_info_interceptor", priority });
   },
 
@@ -4703,11 +4669,12 @@ const spindleApi: RuntimeSpindleAPI = {
 
 // ─── Message handler (host → worker) ─────────────────────────────────────
 
-async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
+async function handleHostMessage(msg: RuntimeHostToWorker & SharedRpcAccountEnvelope): Promise<void> {
 
   switch (msg.type) {
     case 'connection_organization_snapshot': organizationRuntime.receive(msg); break;
     case "init": {
+      defaultSharedRpcAccountScopeId = msg.rpcAccountScopeId;
       manifest = msg.manifest;
       storagePath = msg.storagePath;
       hostDescriptor = msg.host;
@@ -4757,7 +4724,9 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
         const payload = (msg.payload ?? {}) as {
           requestId?: string;
           name?: string;
-          context?: { commit?: boolean } & Record<string, unknown>;
+          context?: { commit?: boolean; env?: Record<string, unknown> & {
+            variables?: Partial<Record<"local" | "global" | "chat", Record<string, string>>>;
+          } } & Record<string, unknown>;
         };
         const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
         const name = typeof payload.name === "string" ? payload.name.toLowerCase() : "";
@@ -4774,8 +4743,23 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
         }
 
         try {
-          macroInvocationStack.push({ commit: payload.context?.commit !== false });
-          const value = await Promise.resolve(handler(payload.context ?? {}));
+          const context = payload.context ?? {};
+          const env = context.env;
+          const variables = env?.variables;
+          const value = await macroInvocationScope.run(
+            { commit: context.commit !== false },
+            () => handler(env ? {
+              ...context,
+              env: {
+                ...env,
+                variables: {
+                  local: new Map(Object.entries(variables?.local ?? {})),
+                  global: new Map(Object.entries(variables?.global ?? {})),
+                  chat: new Map(Object.entries(variables?.chat ?? {})),
+                },
+              },
+            } : context),
+          );
           post({
             type: "macro_result",
             requestId,
@@ -4787,8 +4771,6 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
             requestId,
             error: err?.message || "Macro execution failed",
           });
-        } finally {
-          macroInvocationStack.pop();
         }
         break;
       }
@@ -4966,26 +4948,38 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
     }
 
     case "macro_interceptor_request": {
-      if (macroInterceptorFn) {
+      const handler = macroInterceptorFn;
+      if (handler) {
         try {
-          const result = await macroInterceptorFn(msg.ctx);
+          const ctx = msg.ctx;
+          const result = ctx.sourceOwner && ctx.assemblyId
+            ? await macroInvocationScope.run({ commit: ctx.commit, ownedPreset: true }, () => handler(ctx))
+            : await handler(ctx);
           post({
             type: "macro_interceptor_result",
             requestId: msg.requestId,
             result,
           });
-        } catch (err: any) {
+        } catch (err) {
+          const errMessage = err instanceof Error ? err.message : String(err);
           post({
             type: "log",
             level: "error",
-            message: `Macro interceptor error: ${err.message}`,
+            message: `Macro interceptor error: ${errMessage}`,
           });
           post({
             type: "macro_interceptor_result",
             requestId: msg.requestId,
             result: undefined,
+            error: errMessage,
           });
         }
+      } else {
+        post({
+          type: "macro_interceptor_result",
+          requestId: msg.requestId,
+          result: undefined,
+        });
       }
       break;
     }
@@ -5132,7 +5126,8 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
     }
 
     case "rpc_pool_request": {
-      const handler = sharedRpcHandlers.get(msg.endpoint);
+      const scopeId = sharedRpcAccountScopeId();
+      const handler = scopeId ? sharedRpcHandlers.get(scopeId)?.get(msg.endpoint) : undefined;
       if (!handler) {
         post({
           type: "rpc_pool_handler_result",
@@ -5142,14 +5137,9 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
         break;
       }
 
-      const scope = {
-        id: (msg as any).rpcPermissionScopeId,
-        effectivePermissions: Array.isArray((msg as any).effectivePermissions)
-          ? (msg as any).effectivePermissions
-          : [],
-      };
+      const scope = { id: msg.rpcPermissionScopeId, effectivePermissions: msg.effectivePermissions };
       sharedRpcPermissionScope.run(scope, () => {
-        Promise.resolve(handler({
+        Promise.resolve().then(() => handler({
           endpoint: msg.endpoint,
           requesterExtensionId: msg.requesterExtensionId,
           effectivePermissions: scope.effectivePermissions,
@@ -5176,6 +5166,8 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
         msg.payload !== null &&
         (msg.payload as any).type === "__cors_proxy_request"
       ) {
+        const frontendSessionId = msg.frontendSessionId;
+        if (!frontendSessionId) break;
         const p = msg.payload as { requestId: string; url: string; options?: any }
         spindleApi.cors(p.url, { ...(p.options || {}), responseType: "arraybuffer" }).then(
           (result) => {
@@ -5183,14 +5175,14 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
               type: "__cors_proxy_response",
               requestId: p.requestId,
               result,
-            }, msg.userId)
+            }, msg.userId, { frontendSessionId })
           },
           (err: any) => {
             spindleApi.sendToFrontend({
               type: "__cors_proxy_response",
               requestId: p.requestId,
               error: err?.message || "CORS proxy request failed",
-            }, msg.userId)
+            }, msg.userId, { frontendSessionId })
           }
         )
         break
@@ -5399,4 +5391,11 @@ async function handleHostMessage(msg: RuntimeHostToWorker): Promise<void> {
   }
 }
 
-const channel = createRuntimeChannel((message) => { void handleHostMessage(message as RuntimeHostToWorker); });
+const channel = createRuntimeChannel((message) => {
+  const msg = message as RuntimeHostToWorker & SharedRpcAccountEnvelope;
+  if (msg.rpcAccountScopeId === undefined) {
+    void handleHostMessage(msg);
+  } else {
+    void sharedRpcAccountScope.run({ id: msg.rpcAccountScopeId, read: false }, () => handleHostMessage(msg));
+  }
+});

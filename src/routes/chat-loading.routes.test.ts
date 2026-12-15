@@ -85,6 +85,66 @@ test("chat lorebook selection merges one owned attachment at a time and prunes d
 });
 
 describe("chat open and cursor history", () => {
+  test("selects a deterministic display owner from the requesting user's eligible installations", async () => {
+    const db = getDb();
+    const insert = db.query(`INSERT INTO extensions
+      (id, identifier, name, enabled, install_scope, installed_by_user_id, version, author, github)
+      VALUES (?, ?, ?, ?, ?, ?, '0.0.0', '', '')`);
+    insert.run("foreign", "a_foreign", "Foreign", 1, "user", "other");
+    insert.run("disabled", "b_disabled", "Disabled", 0, "user", "owner");
+    insert.run("operator", "z_operator", "Operator", 1, "operator", null);
+    insert.run("owned", "c_owned", "Owned", 1, "user", "owner");
+    db.query("UPDATE characters SET extensions = ? WHERE id = 'character'").run(JSON.stringify({
+      a_foreign: { display_owner: true }, b_disabled: { display_owner: true },
+      z_operator: { display_owner: true }, c_owned: { display_owner: true },
+    }));
+
+    expect(await (await app.request("/chats/chat?messages=false")).json()).toMatchObject({ character_display_owner: "c_owned" });
+    expect(await (await app.request("/chats/chat/open")).json()).toMatchObject({ chat: { character_display_owner: "c_owned" } });
+    db.query("UPDATE extensions SET enabled = 0 WHERE id = 'owned'").run();
+    expect(await (await app.request("/chats/chat/open")).json()).toMatchObject({ chat: { character_display_owner: "z_operator" } });
+  });
+
+  test("single-message reads return all swipes from the named chat", async () => {
+    const response = await app.request("/chats/chat/messages/m1");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      id: "m1", chat_id: "chat", swipes: ["m1", "alternate"],
+    });
+    expect((await app.request("/chats/chat/messages/second-message")).status).toBe(404);
+    expect((await app.request("/chats/other-chat/messages/foreign-message")).status).toBe(404);
+    expect((await app.request("/chats/chat/messages/search?q=m1")).status).toBe(200);
+  });
+
+  test("backfills only missing owned image sizes in one read per page, without editing saved messages", async () => {
+    const db = getDb();
+    db.run(`INSERT INTO images(id, user_id, filename, width, height) VALUES
+      ('art', 'owner', 'a.png', 960, 720), ('private', 'other', 'b.png', 80, 60)`);
+    const attachments = [
+      { type: "image", image_id: "art" },
+      { type: "image", image_id: "art", width: 400, height: 300 },
+      { type: "image", image_id: "private" },
+      { type: "audio", image_id: "art" },
+    ];
+    insertMessage("first", 10, "chat", { attachments });
+    insertMessage("last", 11, "chat", { attachments });
+    const sql = countSql();
+    const imageReads = () => sql.filter(q => q.includes("FROM images"));
+    await app.request("/chats/chat/messages?limit=1&offset=0");
+    expect(imageReads()).toHaveLength(0);
+    for (const path of ["open?limit=2", "messages?tail=true&limit=2", "messages?beforeIndex=12&beforeId=end&limit=2"]) {
+      const before = imageReads().length;
+      const response = await (await app.request("/chats/chat/" + path)).json();
+      const rows = (response.messages ?? response).data;
+      expect(rows).toHaveLength(2);
+      for (const row of rows) expect(row.extra.attachments).toEqual([
+        { ...attachments[0], width: 960, height: 720 }, ...attachments.slice(1),
+      ]);
+      expect(imageReads()).toHaveLength(before + 1);
+    }
+    expect(db.query("SELECT extra FROM messages WHERE id='first'").get()).toEqual({ extra: JSON.stringify({ attachments }) });
+  });
+
   test("one bounded open returns fresh group members and light swipes, keeping legacy routes", async () => {
     const db = getDb();
     db.query("INSERT INTO characters(id,user_id,name) VALUES('member','owner','Fresh Member')").run();

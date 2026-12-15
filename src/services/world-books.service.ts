@@ -25,6 +25,7 @@ import {
   desiredWorldBookVectorIndexStatus,
   isWorldBookEntryVectorEligible,
 } from "./world-book-vector-state";
+import { worldBookVectorRetryEligibleSql } from "./world-book-vector-retry";
 import { eventBus } from "../ws/bus";
 import { EventType } from "../ws/events";
 import { yieldToEventLoop } from "../llm/stream-utils";
@@ -961,7 +962,10 @@ function applyWorldBookEntryVectorEffects(
     }
   } else if (resetsVectorIndex) {
     deleteWorldBookVectorsAndMaybeRequeue(userId, updated, true, deferredDeletes);
-  } else if (updated.vector_index_status !== "indexed" && isWorldBookEntryVectorEligible(updated)) {
+  } else if (
+    (updated.vector_index_status === "pending" || updated.vector_index_status === "not_enabled") &&
+    isWorldBookEntryVectorEligible(updated)
+  ) {
     vectorizationQueue.queueWorldBookEntryVectorization(userId, updated.id);
   }
 }
@@ -992,7 +996,8 @@ function queueWorldBookEntriesForIndexing(userId: string, worldBookId: string): 
        AND vectorized = 1
        AND disabled = 0
        AND length(trim(content)) > 0
-       AND vector_index_status IN ('pending', 'error', 'not_enabled')`
+       AND vector_index_status IN ('pending', 'error', 'not_enabled')
+       AND ${worldBookVectorRetryEligibleSql("world_book_entries")}`
   ).all(worldBookId) as Array<{ id: string }>;
 
   for (const row of rows) {
@@ -2000,6 +2005,7 @@ export async function deleteEntry(
   userId: string,
   id: string,
   expectedRevision?: number,
+  worldBookId?: string,
 ): Promise<boolean> {
   const parsedExpectedRevision = parseExpectedRevision(
     expectedRevision,
@@ -2007,7 +2013,7 @@ export async function deleteEntry(
   );
   // Verify the entry belongs to a world book owned by this user
   const entry = await getEntryAsync(userId, id);
-  if (!entry) return false;
+  if (!entry || (worldBookId !== undefined && entry.world_book_id !== worldBookId)) return false;
   assertEntryExpectedRevision(entry, parsedExpectedRevision);
 
   const deleted = await embeddingsSvc.deleteWorldBookEntryEmbeddingsBeforeSourceDelete(
@@ -2016,15 +2022,17 @@ export async function deleteEntry(
     async () => {
       const [result] = await executeDatabaseOperation<[{ changes: number }, unknown]>({
         kind: "transaction", statements: [
-          { sql: "DELETE FROM world_book_entries WHERE id = ? AND (? IS NULL OR revision = ?) AND world_book_id IN (SELECT id FROM world_books WHERE user_id = ?)", bindings: [id, parsedExpectedRevision ?? null, parsedExpectedRevision ?? null, userId] },
+          { sql: "DELETE FROM world_book_entries WHERE id = ? AND world_book_id = ? AND (? IS NULL OR revision = ?) AND world_book_id IN (SELECT id FROM world_books WHERE user_id = ?)", bindings: [id, entry.world_book_id, parsedExpectedRevision ?? null, parsedExpectedRevision ?? null, userId] },
           { sql: "UPDATE world_books SET updated_at = ? WHERE id = ? AND user_id = ? AND changes() > 0", bindings: [Math.floor(Date.now() / 1000), entry.world_book_id, userId] },
         ],
       });
       const removed = result.changes > 0;
       if (!removed) {
-        if (parsedExpectedRevision !== undefined) {
-          const current = await getEntryAsync(userId, id);
-          if (current) {
+        const current = await getEntryAsync(userId, id);
+        if (current) {
+          // The source survived a concurrent edit or move after vector cleanup.
+          queueReindexForEntries(userId, [current]);
+          if (parsedExpectedRevision !== undefined && (worldBookId === undefined || current.world_book_id === worldBookId)) {
             throwEntryRevisionConflict(id, parsedExpectedRevision, current);
           }
         }
@@ -2723,16 +2731,19 @@ export function importWorldBook(
   const bookName = payload.name || payload.originalName || "Imported World Book";
   const description = payload.description || "";
 
-  const worldBook = createWorldBook(userId, {
-    name: bookName,
-    description,
-    metadata: { source: "import" },
-  });
-
   const rawEntries = normalizeImportedEntries(payload.entries);
   const inputs = rawEntries.map((raw, i) => normalizeImportedEntryInput(raw, i, { format: payload.type === "lumiverse_world_book" ? "lumiverse" : "standard" }));
 
-  const result = bulkInsertEntries(worldBook.id, inputs, { signal: options.signal });
+  // A failed file must roll back both the book and any earlier entry chunks.
+  const { worldBook, result } = getDb().transaction(() => {
+    const worldBook = createWorldBook(userId, {
+      name: bookName,
+      description,
+      metadata: { source: "import" },
+    }, { emitEvent: false });
+    const result = bulkInsertEntries(worldBook.id, inputs, { signal: options.signal });
+    return { worldBook, result };
+  })();
   queueVectorizationsBatch(userId, result.vectorizedIds);
 
   emitWorldBookChanged(userId, worldBook.id);

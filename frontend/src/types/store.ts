@@ -1,4 +1,5 @@
 import type { RecentConnections } from '@/lib/connectionRecents'
+import type { AddProfileOptions } from '@/store/slices/connections-order-merge'
 import type { CharacterIndexItem } from './api'
 import type { ConnectionLibraries } from '@/lib/connectionLibrary'
 import type { Message, Character, Persona, Preset, ConnectionProfile, ProviderInfo, RecentChat, GroupedRecentChat, PaginatedResult, Pack, PackWithItems, LumiaItem, LoomItem, ImageGenConnectionProfile, ImageGenProviderInfo } from './api'
@@ -463,6 +464,8 @@ export interface ReasoningSettings {
   thinkingDisplay: ThinkingDisplay
   /** Z.AI-only. Omitted means use Z.AI's API/model default. */
   clearThinking?: boolean
+  /** Z.AI-only. Streams native function-call arguments with the response. */
+  streamToolCalls?: boolean
   /** Google Gemini / Vertex only. Replays optional non-tool thought signatures. */
   replayThoughtSignatures?: boolean
   /**
@@ -815,6 +818,8 @@ export interface SettingsSlice {
   /** Account-synced composer action bar layout; null until first saved. */
   composerActionBar: { order: string[]; hidden: string[] } | null
   defaultImpersonationMode: ImpersonationPreference
+  /** Maximum inline tool execution rounds per reply. Null uses the server default. */
+  inlineToolMaxRounds: number | null
   chatWidthMode: 'full' | 'comfortable' | 'compact' | 'custom'
   centerChatWithSidebar: boolean
   chatContentMaxWidth: number
@@ -1034,7 +1039,7 @@ export interface ConnectionsSlice {
   setProfiles: (profiles: ConnectionProfile[]) => void
   setActiveProfile: (id: string | null, reason?: ActiveProfileSwitchReason) => void
 
-  addProfile: (profile: ConnectionProfile) => void
+  addProfile: (profile: ConnectionProfile, options?: AddProfileOptions) => void
   updateProfile: (id: string, updates: Partial<ConnectionProfile>) => void
   removeProfile: (id: string) => void
   applyProfileOrder: (orderedIds: string[]) => void
@@ -1050,6 +1055,7 @@ export type PackSortField = 'name' | 'updated' | 'created'
 export interface PacksSlice {
   packs: Pack[]
   selectedPackId: string | null
+  workshopPackId: string | null
   packSearchQuery: string
   packFilterTab: PackFilterTab
   packSortField: PackSortField
@@ -1067,6 +1073,7 @@ export interface PacksSlice {
   updatePackInStore: (id: string, pack: Pack) => void
   removePack: (id: string) => void
   setSelectedPackId: (id: string | null) => void
+  setWorkshopPackId: (id: string | null) => void
   setPackSearchQuery: (query: string) => void
   setPackFilterTab: (tab: PackFilterTab) => void
   setPackSortField: (field: PackSortField) => void
@@ -1078,7 +1085,6 @@ export interface PacksSlice {
   setSelectedLoomUtils: (items: LoomItem[]) => void
   setSelectedLoomRetrofits: (items: LoomItem[]) => void
   setPackWithItems: (id: string, data: PackWithItems) => void
-  removePackWithItems: (id: string) => void
 }
 
 // ---- Council Slice ----
@@ -1133,13 +1139,6 @@ export interface CouncilSlice {
   loadCouncilSettings: (shouldApply?: () => boolean) => Promise<void>
   saveCouncilSettings: (partial: Partial<CouncilSettings>) => Promise<void>
   loadAvailableTools: (shouldApply?: () => boolean) => Promise<void>
-  /** Set merged council tools from pre-fetched data (bootstrap payload).
-   *  Same merge rules as `loadAvailableTools`, zero network round trips. */
-  hydrateCouncilTools: (
-    councilTools: CouncilToolDefinition[],
-    spindleTools: import('lumiverse-spindle-types').ToolRegistration[],
-    extensions: Array<{ id: string; name: string }>
-  ) => void
 
   addCouncilMember: (member: CouncilMember) => void
   addCouncilMembersFromPack: (packId: string) => number
@@ -1822,7 +1821,7 @@ export interface ImageGenConnectionsSlice {
 
   setImageGenProfiles: (profiles: ImageGenConnectionProfile[], expectedVersion?: number) => void
   setActiveImageGenConnection: (id: string | null) => void
-  addImageGenProfile: (profile: ImageGenConnectionProfile) => void
+  addImageGenProfile: (profile: ImageGenConnectionProfile, options?: AddProfileOptions) => void
   updateImageGenProfile: (id: string, updates: Partial<ImageGenConnectionProfile>) => void
   removeImageGenProfile: (id: string) => void
   applyImageGenProfileOrder: (orderedIds: string[]) => void
@@ -1847,7 +1846,7 @@ export interface DecisionConnectionsSlice {
   decisionProviders: import('@/types/api').DecisionProviderInfo[]
 
   setDecisionProfiles: (profiles: import('@/types/api').DecisionConnectionProfile[]) => void
-  addDecisionProfile: (profile: import('@/types/api').DecisionConnectionProfile) => void
+  addDecisionProfile: (profile: import('@/types/api').DecisionConnectionProfile, options?: AddProfileOptions) => void
   updateDecisionProfile: (id: string, updates: Partial<import('@/types/api').DecisionConnectionProfile>) => void
   removeDecisionProfile: (id: string) => void
   applyDecisionProfileOrder: (orderedIds: string[]) => void
@@ -1859,7 +1858,7 @@ export interface SttConnectionsSlice {
   sttProviders: import('@/types/api').SttProviderInfo[]
 
   setSttProfiles: (profiles: import('@/types/api').SttConnectionProfile[]) => void
-  addSttProfile: (profile: import('@/types/api').SttConnectionProfile) => void
+  addSttProfile: (profile: import('@/types/api').SttConnectionProfile, options?: AddProfileOptions) => void
   updateSttProfile: (id: string, updates: Partial<import('@/types/api').SttConnectionProfile>) => void
   removeSttProfile: (id: string) => void
   applySttProfileOrder: (orderedIds: string[]) => void
@@ -1872,7 +1871,7 @@ export interface TtsConnectionsSlice {
   ttsProviders: import('@/types/api').TtsProviderInfo[]
 
   setTtsProfiles: (profiles: import('@/types/api').TtsConnectionProfile[]) => void
-  addTtsProfile: (profile: import('@/types/api').TtsConnectionProfile) => void
+  addTtsProfile: (profile: import('@/types/api').TtsConnectionProfile, options?: AddProfileOptions) => void
   updateTtsProfile: (id: string, updates: Partial<import('@/types/api').TtsConnectionProfile>) => void
   removeTtsProfile: (id: string) => void
   applyTtsProfileOrder: (orderedIds: string[]) => void
@@ -2043,11 +2042,7 @@ export interface ConnectionSlice {
    * the session so the connection-lost overlay only appears AFTER an initial healthy connection.
    */
   wsHasEverConnected: boolean
-  /**
-   * True once a new service worker bundle has been detected (post-reconnect bundle check).
-   * Keeps the connection-lost overlay mounted with "Updating…" messaging until the page reloads
-   * — vite-plugin-pwa's onNeedReload callback in main.tsx performs the reload itself.
-   */
+  /** Keeps the frontend update overlay visible while preparing to reload. */
   wsUpdatePending: boolean
   setWsConnected: (connected: boolean) => void
   setWsAuthSynced: (synced: boolean) => void

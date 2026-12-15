@@ -1,6 +1,7 @@
 //! Frontend window — a native WebView loading the local Lumiverse server.
 
 use crate::desktop_surface::{Backend, SurfaceMode};
+use crate::profile::{configure_webview, webview_window_builder};
 
 use std::{
     path::PathBuf,
@@ -11,7 +12,7 @@ use std::{
 };
 use tauri::{
     webview::DownloadEvent, AppHandle, Emitter, LogicalSize, Manager, State, Webview, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    WebviewWindow, WindowEvent,
 };
 
 /// Emit a native marker after the hidden webview has created its tray icon.
@@ -123,24 +124,6 @@ const CHROMED_WIDGET_MIN_HEIGHT: u32 = 100;
 const WIDGET_MAX_WIDTH: u32 = 7680;
 const WIDGET_MAX_HEIGHT: u32 = 4320;
 
-// WebView2 explicitly supports this switch for applications whose foreground
-// work must not be coalesced into background-timer batches. Supplying browser
-// arguments replaces Wry's defaults, so retain its UI/SmartScreen feature
-// exclusions and gesture-free playback alongside the streaming fix. Every
-// WebView in this process uses the same value because WebView2 requires matching
-// environment options for a shared user-data directory.
-#[cfg(target_os = "windows")]
-const WINDOWS_WEBVIEW_BROWSER_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling";
-
-fn configure_webview_runtime<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
-    builder: WebviewWindowBuilder<'a, R, M>,
-) -> WebviewWindowBuilder<'a, R, M> {
-    #[cfg(target_os = "windows")]
-    let builder = builder.additional_browser_args(WINDOWS_WEBVIEW_BROWSER_ARGS);
-    crate::profile::configure_webview(builder)
-}
-
 fn create_frontend_popup(
     app: &AppHandle,
     url: tauri::Url,
@@ -172,7 +155,7 @@ fn create_frontend_popup(
     let popup_id = NEXT_FRONTEND_POPUP_ID.fetch_add(1, Ordering::Relaxed);
     let label = format!("frontend-popup-{popup_id}");
     let child_app = app.clone();
-    let popup = configure_webview_runtime(WebviewWindowBuilder::new(
+    let popup = configure_webview(webview_window_builder(
         app,
         &label,
         // The browser attaches this view to the opener and loads the original
@@ -288,6 +271,7 @@ pub fn close_current_sso_popup(window: WebviewWindow) -> Result<(), String> {
 
 /// Cmd+W belongs to the focused authorization window while one is active.
 /// Hiding the main frontend instead leaves the popup stranded on macOS.
+#[cfg(target_os = "macos")]
 pub fn close_focused_popup<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     let popup = app.webview_windows().into_values().find(|window| {
         is_frontend_popup_label(window.label()) && window.is_focused().unwrap_or(false)
@@ -793,6 +777,9 @@ fn persist_bounds<R: tauri::Runtime>(
     state: &FrontendState,
     window: &tauri::WebviewWindow<R>,
 ) {
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
     if let (Ok(pos), Ok(size)) = (window.inner_position(), window.inner_size()) {
         let bounds = (pos.x, pos.y, size.width, size.height);
         *state.bounds.lock().unwrap() = Some(bounds);
@@ -802,7 +789,7 @@ fn persist_bounds<R: tauri::Runtime>(
 
 /// Give the visible frontend its normal task-switcher presence, without
 /// making the always-running tray host appear as a separate desktop app.
-pub fn set_frontend_task_switcher_visible<R: tauri::Runtime>(
+fn set_frontend_task_switcher_visible<R: tauri::Runtime>(
     app: &AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     visible: bool,
@@ -816,6 +803,22 @@ pub fn set_frontend_task_switcher_visible<R: tauri::Runtime>(
     window
         .set_skip_taskbar(!visible)
         .map_err(|error| error.to_string())
+}
+
+fn reveal_frontend_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+) -> Result<(), String> {
+    set_frontend_task_switcher_visible(app, window, true)?;
+    #[cfg(target_os = "macos")]
+    app.show().map_err(|error| error.to_string())?;
+    if window.is_minimized().map_err(|error| error.to_string())? {
+        window.unminimize().map_err(|error| error.to_string())?;
+    }
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())?;
+    emit_frontend_presence(app, window);
+    Ok(())
 }
 
 pub fn hide_frontend_window<R: tauri::Runtime>(app: &AppHandle<R>) {
@@ -890,13 +893,7 @@ pub fn show_frontend(
         if target_changed {
             window.navigate(url).map_err(|e| e.to_string())?;
         }
-        set_frontend_task_switcher_visible(&app, &window, true)?;
-        #[cfg(target_os = "macos")]
-        app.show().map_err(|e| e.to_string())?;
-        window.show().map_err(|e| e.to_string())?;
-        window.set_focus().map_err(|e| e.to_string())?;
-        emit_frontend_presence(&app, &window);
-        return Ok(());
+        return reveal_frontend_window(&app, &window);
     }
 
     let mut startup_appearance = load_frontend_startup_appearance(&app);
@@ -908,7 +905,7 @@ pub fn show_frontend(
         surface_mode.webview_background(Backend::current(), startup_appearance.native_color);
     let popup_app = app.clone();
     let frontend_origin = url.origin().ascii_serialization();
-    let mut builder = WebviewWindowBuilder::new(&app, FRONTEND_LABEL, WebviewUrl::External(url))
+    let mut builder = webview_window_builder(&app, FRONTEND_LABEL, WebviewUrl::External(url))
         .title(FRONTEND_TITLE)
         .disable_drag_drop_handler()
         .inner_size(DEFAULT_WIDTH as f64, DEFAULT_HEIGHT as f64)
@@ -946,7 +943,7 @@ pub fn show_frontend(
     if let Some([red, green, blue, alpha]) = webview_background {
         builder = builder.background_color(tauri::webview::Color(red, green, blue, alpha));
     }
-    builder = configure_webview_runtime(builder);
+    builder = configure_webview(builder);
 
     // Quality mode opts into the high-refresh WebView configuration where
     // macOS supports it. Balanced and efficiency retain WebKit's stock policy.
@@ -1141,21 +1138,20 @@ pub fn close_frontend(
     }
 }
 
-/// Reload the current frontend URL, bringing a hidden frontend back first.
+/// Reload the current frontend URL and bring its window forward.
 /// This preserves the user's route (and its query/hash) while reconnecting to
 /// a restarted server or refreshing frontend assets.
 #[tauri::command]
 pub fn reload_frontend(app: AppHandle) -> Result<(), String> {
-    let window = app
-        .get_webview_window(FRONTEND_LABEL)
-        .ok_or("Frontend is not open")?;
-    set_frontend_task_switcher_visible(&app, &window, true)?;
-    #[cfg(target_os = "macos")]
-    app.show().map_err(|e| e.to_string())?;
-    window.show().map_err(|e| e.to_string())?;
-    window.set_focus().map_err(|e| e.to_string())?;
-    emit_frontend_presence(&app, &window);
-    window.reload().map_err(|e| e.to_string())
+    reload_frontend_window(&app)
+}
+
+pub fn reload_frontend_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(FRONTEND_LABEL) {
+        window.reload().map_err(|error| error.to_string())?;
+        reveal_frontend_window(app, &window)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1381,7 +1377,7 @@ pub fn show_extension_widget(
             .map_err(|error| error.to_string())?;
         window.show().map_err(|error| error.to_string())?;
     } else {
-        let builder = configure_webview_runtime(WebviewWindowBuilder::new(
+        let builder = configure_webview(webview_window_builder(
             &app,
             &label,
             WebviewUrl::External(url),
@@ -1816,7 +1812,7 @@ pub fn show_frontend_url_settings(app: AppHandle) -> Result<(), String> {
             connection_dialog_size(work.size.width, work.size.height, monitor.scale_factor())
         })
         .unwrap_or((620.0, 680.0, 320.0, 240.0));
-    let mut builder = configure_webview_runtime(WebviewWindowBuilder::new(
+    let mut builder = configure_webview(webview_window_builder(
         &app,
         LABEL,
         WebviewUrl::App("custom-url.html".into()),

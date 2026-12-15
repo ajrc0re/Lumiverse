@@ -67,7 +67,9 @@ Connection…**. This resizable window scrolls on smaller or scaled displays.
 **Start Local Server at Launch** controls automatic startup. **Launch at Login**
 registers the desktop app as a login item. Quitting stops only the server
 processes Desktop owns. Closing the integrated browser closes its floating
-widgets, while the tray stays available.
+widgets, while the tray stays available. Opening Lumiverse Desktop again
+brings up the integrated browser in the running app without restarting the
+local server.
 
 ### Connect to a remote instance
 
@@ -134,8 +136,10 @@ are disabled while a remote instance is selected.
 ## Menu and updates
 
 - **Start Server / Stop Server** controls Desktop's local server.
-- **Browser** opens, closes or reloads the integrated browser, opens the system
-  browser, changes the connection and manages desktop authorization.
+- **Browser** has separate controls to open, reload and close the integrated
+  browser. **Reload Integrated Browser** refreshes the current page and brings
+  its window forward. The menu also opens the system browser, changes the
+  connection and manages desktop authorization.
 - **Serving Stats** reports the port, PID, uptime, branch and version when allowed.
 - **Serving Stats → Allow Remote Access** lets other devices connect directly
   to the built-in server. Changing it restarts a running server; a stopped
@@ -166,6 +170,25 @@ and for installing a mobile PWA; see [Connect to a remote instance](#connect-to-
 Turning this toggle off limits direct connections to this computer; a separately
 configured reverse proxy or Tailscale Serve can still forward to its local port.
 
+### Built-in server environment
+
+Select **Open Lumiverse Data Folder** from the tray and open `server.env` in a
+text editor. Desktop creates a commented template if the file is missing.
+Save your changes, then use **Stop Server** and **Start Server** to apply them.
+
+```dotenv
+LUMIVERSE_SPINDLE_PREBUNDLE=true
+BUN_OPTIONS=--smol
+```
+
+The first setting enables the experimental Spindle prebundle. The second adds
+Bun's smaller heap mode to extension subprocesses. The main backend already
+uses smol mode by default. To disable it, set `LUMIVERSE_SMOL=false` and remove
+`--smol` from `BUN_OPTIONS`.
+
+Variables already set when Desktop launches take precedence. Desktop's saved
+data folder, port, and network access settings still control the launcher.
+
 ## Linux graphics and browser troubleshooting
 
 Use **Browser → Linux Graphics & Diagnostics…** to choose a backend/rendering
@@ -192,7 +215,7 @@ handler. Desktop tries the OpenURI portal, then a host launcher when no portal
 request was dispatched. A cancelled or ambiguous portal request does not
 silently launch a second browser. Use the manual sign-in link or Retry.
 
-Official AppImages include their GStreamer audio plugins. Installing host
+<a id="audio-is-silent-on-linux"></a>Official AppImages include their GStreamer audio plugins. Installing host
 plugins does not repair an older incomplete bundle; download a current build.
 Distro-native packages and raw binaries need their own matching GTK/WebKitGTK
 and GStreamer base/good runtime packages.

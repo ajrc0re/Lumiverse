@@ -84,6 +84,13 @@ export abstract class OpenAICompatibleProvider implements LlmProvider {
   abstract readonly defaultUrl: string;
   abstract readonly capabilities: ProviderCapabilities;
 
+  protected readReasoningText(fields?: { reasoning?: unknown; reasoning_content?: unknown } | null): string | undefined {
+    const reasoning = fields?.reasoning;
+    if (typeof reasoning === "string" && reasoning.length > 0) return reasoning;
+    const reasoningContent = fields?.reasoning_content;
+    if (typeof reasoningContent === "string" && reasoningContent.length > 0) return reasoningContent;
+  }
+
   protected splitMirroredReasoning(
     content: unknown,
     reasoning: unknown,
@@ -160,11 +167,12 @@ export abstract class OpenAICompatibleProvider implements LlmProvider {
 
     const res = await fetchWithPreflightAbort(url, {
       method: "POST",
+      timeout: request.providerIdleTimeoutMs,
       headers: this.headers(apiKey),
       body: JSON.stringify(body),
     }, request.signal, { observer: request.onProviderRequest, provider: this.name, model: request.model, credentials: [apiKey] });
 
-    if (!res.ok) await throwProviderResponseError(this.displayName, GENERATE_OPERATION, res);
+    if (!res.ok) await throwProviderResponseError(this.displayName, GENERATE_OPERATION, res, request.signal);
 
     const data = (await readJsonWithAbort<any>(res, request.signal)) as any;
     throwIfProviderError(data, this.displayName, GENERATE_OPERATION);
@@ -188,7 +196,7 @@ export abstract class OpenAICompatibleProvider implements LlmProvider {
 
     const normalized = this.splitMirroredReasoning(
       choice?.message?.content || refusal,
-      choice?.message?.reasoning || choice?.message?.reasoning_content,
+      this.readReasoningText(choice?.message),
     );
 
     // OpenRouter (and some routed providers) return normalized `reasoning_details`
@@ -233,13 +241,13 @@ export abstract class OpenAICompatibleProvider implements LlmProvider {
 
     const res = await fetchWithPreflightAbort(url, {
       method: "POST",
+      timeout: request.providerIdleTimeoutMs,
       headers: this.headers(apiKey),
       body: JSON.stringify(body),
     }, request.signal, { observer: request.onProviderRequest, provider: this.name, model: request.model, credentials: [apiKey] });
 
-    if (!res.ok) await throwProviderResponseError(this.displayName, STREAM_OPERATION, res);
+    if (!res.ok) await throwProviderResponseError(this.displayName, STREAM_OPERATION, res, request.signal);
 
-    let reasoningKey: "reasoning" | "reasoning_content" | null = null;
     const toolCallBuffer: { id: string; name: string; argsJson: string }[] = [];
     const reasoningDetails = new ReasoningDetailsAccumulator();
     let finishReason: string | undefined;
@@ -268,12 +276,8 @@ export abstract class OpenAICompatibleProvider implements LlmProvider {
         if (tc.function?.arguments) toolCallBuffer[idx].argsJson += tc.function.arguments;
       }
       reasoningDetails.push(delta?.reasoning_details);
-      if (!reasoningKey) {
-        if (delta?.reasoning !== undefined) reasoningKey = "reasoning";
-        else if (delta?.reasoning_content !== undefined) reasoningKey = "reasoning_content";
-      }
       const normalized = this.splitMirroredReasoning(
-        delta?.content || delta?.refusal, reasoningKey ? delta?.[reasoningKey] : undefined,
+        delta?.content || delta?.refusal, this.readReasoningText(delta),
       );
       const usage = parsed.usage ? {
         prompt_tokens: parsed.usage.prompt_tokens || 0,
@@ -467,7 +471,7 @@ export abstract class OpenAICompatibleProvider implements LlmProvider {
   }
 
   /** Keys that are internal to Lumiverse and should never be sent to any provider API. */
-  protected static readonly INTERNAL_PARAMS = new Set(["max_context_length", "_include_usage", "use_responses_api", "_nanogpt"]);
+  protected static readonly INTERNAL_PARAMS = new Set(["max_context_length", "_include_usage", "use_responses_api", "_nanogpt", "_zai_tool_stream"]);
 
   /** Serialize once with the same message expansion rules used on the wire. */
   serializeMessages(messages: LlmMessage[]): any[] {

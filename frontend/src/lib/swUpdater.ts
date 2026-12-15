@@ -2,12 +2,7 @@ import { useStore } from '@/store'
 import { isServiceWorkerReplacement } from './swUpdatePolicy'
 
 /**
- * Holds the active service-worker registration outside React so a recovered
- * server connection can immediately check whether its frontend bundle changed.
- *
- * The reconnect path only reaches this after a previously healthy connection
- * has completed a new authenticated ping/pong round trip. That avoids update
- * checks during initial load or while a transient connection is still down.
+ * Keep the offline cache current independently of the running document.
  */
 let registration: ServiceWorkerRegistration | null = null
 let checkRequested = false
@@ -31,11 +26,17 @@ function setBundleUpdatePending(pending: boolean): void {
   }
 }
 
-/** Called once from main.tsx with the registration returned by vite-plugin-pwa. */
-export function rememberRegistration(reg: ServiceWorkerRegistration | undefined): void {
+export function rememberRegistration(
+  reg: ServiceWorkerRegistration | undefined,
+  { showUpdateOverlay }: { showUpdateOverlay: boolean },
+): void {
   if (!reg) return
   registration = reg
+  if (showUpdateOverlay) watchServiceWorkerReplacement(reg)
+  if (checkRequested) void checkForServiceWorkerUpdate()
+}
 
+function watchServiceWorkerReplacement(reg: ServiceWorkerRegistration): void {
   // Registration can resolve after updatefound, with a worker already installing.
   const watchInstalling = () => {
     const installing = reg.installing
@@ -52,7 +53,6 @@ export function rememberRegistration(reg: ServiceWorkerRegistration | undefined)
 
     // If the new worker fails to install (e.g. precache fetch fails), clear
     // the flag so the user isn't stuck behind a spinner that never resolves.
-    // A controller change reloads the page on success.
     installing.addEventListener('statechange', () => {
       if (installing.state === 'redundant') {
         setBundleUpdatePending(false)
@@ -66,14 +66,9 @@ export function rememberRegistration(reg: ServiceWorkerRegistration | undefined)
     reg.addEventListener('updatefound', watchInstalling)
   }
   watchInstalling()
-  if (checkRequested) void checkForBundleUpdate()
 }
 
-/**
- * Check for a new service worker immediately after a verified server
- * reconnect, foreground resume, or periodic poll.
- */
-export function checkForBundleUpdate(): Promise<void> {
+export function checkForServiceWorkerUpdate(): Promise<void> {
   if (!registration) {
     checkRequested = true
     return Promise.resolve()

@@ -3,8 +3,10 @@ import { BrowserRouter } from 'react-router'
 import MessageList from '@/components/chat/MessageList'
 import { useStore } from '@/store'
 import { messagesApi } from '@/api/chats'
+import { generateApi } from '@/api/generate'
 import { registerDisplayResolver } from '@/lib/spindle/display-resolver-registry'
-import { resetDisplayRegexCachesForTests } from '@/hooks/useDisplayRegex'
+import { createDOMHelper } from '@/lib/spindle/dom-helper'
+import { invalidateDisplayRegexCacheForMessage, resetDisplayRegexCachesForTests } from '@/hooks/useDisplayRegex'
 import { initI18n } from '@/i18n'
 import { reconcileMessageTagRuntimeCapabilities } from '@/lib/spindle/message-tag-runtime-readiness'
 import type { Message } from '@/types/api'
@@ -41,6 +43,10 @@ useStore.setState({
 } as never)
 reconcileMessageTagRuntimeCapabilities([])
 
+let hideStatus = false
+let displayGate: PromiseWithResolvers<void> | undefined
+let swipeGate: PromiseWithResolvers<void> | undefined
+const extensionDom = createDOMHelper('scroll-fixture', 'scroll-fixture')
 registerDisplayResolver('scroll-fixture', {
   ready: () => true,
   finalizeWithoutScripts: true,
@@ -50,7 +56,12 @@ registerDisplayResolver('scroll-fixture', {
   },
   resolveTemplates: async ({ templates }) => ({ resolved: templates }),
   applyScripts: async ({ content }) => {
+    if (displayGate) await displayGate.promise
     await new Promise(resolve => setTimeout(resolve, displayDelay))
+    if (mode === 'reflow') {
+      return { content: content.replace(/\[status:(hidden|shown)\]/g, (_, state) =>
+        hideStatus || state === 'hidden' ? '' : Array.from({ length: 8 }, (_, i) => `Status line ${i}.`).join('\n\n')) }
+    }
     const index = Number(content.match(/^(?:Source|Message) (\d+)/)?.[1])
     return { content: isHtml(index)
       ? `<div><style>.fixture-html{padding:18px;background:#323044;border:1px solid #a99cdb}.fixture-html p{margin:0 0 12px}</style><article class="fixture-html" style="min-height:${120 + index % 9 * 180}px"><p>Rendered card ${index}</p><p>${'Resolved HTML content. '.repeat(1 + index % 6)}</p></article></div>`
@@ -63,7 +74,39 @@ messagesApi.before = async (_chatId, boundary, limit) => {
   const older = messages.filter(message => message.index_in_chat < boundary.index)
   return { data: older.slice(-limit), has_more: older.length > limit, limit }
 }
+messagesApi.swipe = async (_chatId, messageId, direction) => {
+  if (swipeGate) await swipeGate.promise
+  const state = useStore.getState()
+  const message = state.messages.find(entry => entry.id === messageId)!
+  const swipe_id = message.swipe_id + (direction === 'right' ? 1 : -1)
+  const next = { ...message, swipe_id, content: message.swipes[swipe_id]! }
+  state.updateMessage(messageId, next)
+  return next
+}
+generateApi.start = async () => ({ generationId: 'scroll-fixture-generation' })
 Object.assign(window, {
+  setScrollFixtureSwipeHeld(held: boolean) {
+    if (held) swipeGate ??= Promise.withResolvers<void>()
+    else {
+      swipeGate?.resolve()
+      swipeGate = undefined
+    }
+  },
+  injectScrollFixtureHtml(target: Element) {
+    const wrapper = extensionDom.inject(target, '<div style="height: 640px">Extension HTML</div>')
+    return () => extensionDom.uninject(wrapper)
+  },
+  setScrollFixtureDisplayHeld(held: boolean) {
+    if (held) displayGate ??= Promise.withResolvers<void>()
+    else {
+      displayGate?.resolve()
+      displayGate = undefined
+    }
+  },
+  setFixtureStatusHidden(hidden: boolean) {
+    hideStatus = hidden
+    invalidateDisplayRegexCacheForMessage('message-119')
+  },
   scrollFixtureStore: useStore,
   clearScrollFixtureCaches: resetDisplayRegexCachesForTests,
   scrollFixtureLoadedCount: () => useStore.getState().messages.length,

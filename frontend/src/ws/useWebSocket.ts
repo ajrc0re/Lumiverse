@@ -51,7 +51,6 @@ import { selectedPresetHistorySignature } from '@/lib/preset-history'
 import { triggerTTSAutoPlay } from '@/hooks/useTTSAutoPlay'
 import { recoverPooledGeneration, requestStreamGapRecovery } from '@/lib/generation-recovery'
 import { getIOSAppState, subscribeIOSAppState } from '@/lib/ios-app-state'
-import { checkForBundleUpdate } from '@/lib/swUpdater'
 import type {
   StreamTokenPayload,
   GenerationStartedPayload,
@@ -488,10 +487,6 @@ export function useWebSocket() {
   const lastExtensionSyncAtRef = useRef(0)
   const lastOperatorUpdateToastKeyRef = useRef<string | null>(null)
   const announcedExtensionUpdatesRef = useRef<Set<string>>(new Set())
-  // Set only after a confirmed healthy session drops. The following verified
-  // reconnect then gets one prompt service-worker update check, which catches
-  // bundles rebuilt while the server was unavailable.
-  const pendingReconnectBundleCheckRef = useRef(false)
 
   useEffect(() => {
     wsClient.setSpindleInfoLogging(spindleInfoLoggingEnabled)
@@ -662,14 +657,14 @@ export function useWebSocket() {
     const regexRefresh = createRegexRefreshScheduler((shouldApply) => store.getState().loadRegexScripts(shouldApply))
 
     const unsubs = [
-      wsClient.on(EventType.DECISION_CONNECTION_CHANGED, (payload: { id: string; deleted?: boolean; profile?: DecisionConnectionProfile }) => {
+      wsClient.on(EventType.DECISION_CONNECTION_CHANGED, (payload: { id: string; deleted?: boolean; profile?: DecisionConnectionProfile; duplicatedFromId?: string }) => {
         const store = useStore.getState()
         if (payload.deleted) store.removeDecisionProfile(payload.id)
         else if (payload.profile) {
           if (payload.profile.is_default) {
             for (const profile of store.decisionProfiles) if (profile.id !== payload.id && profile.is_default) store.updateDecisionProfile(profile.id, { is_default: false })
           }
-          store.addDecisionProfile(payload.profile)
+          store.addDecisionProfile(payload.profile, payload.duplicatedFromId ? { afterId: payload.duplicatedFromId } : undefined)
         }
       }),
       subscribeDesktopDiscordPresenceRefresh(wsClient),
@@ -686,17 +681,10 @@ export function useWebSocket() {
       }),
       wsClient.on(WS_CLOSE, () => {
         store.getState().setWsConnected(false)
-        if (store.getState().wsHasEverConnected) {
-          pendingReconnectBundleCheckRef.current = true
-        }
         bindProviderProjection(store.getState().user?.id)?.beginReconnectResync()
       }),
       wsClient.on(WS_PONG, () => {
         store.getState().setWsRoundTripVerified(true)
-        if (pendingReconnectBundleCheckRef.current) {
-          pendingReconnectBundleCheckRef.current = false
-          void checkForBundleUpdate()
-        }
       }),
       // A backgrounded PWA cannot use its frozen JS timers as evidence that
       // the server died. Keep the failure overlay suppressed until a fresh,
@@ -1314,8 +1302,11 @@ export function useWebSocket() {
             state.updateChatHead(payload.generationId, {
               status: payload.error ? 'error' : 'completed',
             })
-            // Ping when a backgrounded chat finishes successfully
-            if (!payload.error && state.chatHeadsEnabled && state.chatHeadsCompletionSoundEnabled) {
+            // A completion can arrive before the saved sound preference loads.
+            if (
+              !payload.error && state.fullSettingsLoaded
+              && state.chatHeadsEnabled && state.chatHeadsCompletionSoundEnabled
+            ) {
               playNotificationPing(state.chatHeadsCustomCompletionSound?.uploadedAt ?? null)
             }
           }
@@ -1971,14 +1962,14 @@ export function useWebSocket() {
       // or a preset operation. Reconcile them through the same store setters
       // used by the native manager, while avoiding duplicate rows when the
       // initiating tab already applied the REST response locally.
-      wsClient.on(EventType.CONNECTION_PROFILE_LOADED, (payload: { id?: string; profile?: ConnectionProfile }) => {
+      wsClient.on(EventType.CONNECTION_PROFILE_LOADED, (payload: { id?: string; profile?: ConnectionProfile; duplicatedFromId?: string }) => {
         const profile = payload?.profile
         if (!profile || typeof profile.id !== 'string' || !profile.id) return
         const state = store.getState()
         if (state.profiles.some((candidate) => candidate.id === profile.id)) {
           state.updateProfile(profile.id, profile)
         } else {
-          state.addProfile(profile)
+          state.addProfile(profile, payload.duplicatedFromId ? { afterId: payload.duplicatedFromId } : undefined)
         }
       }),
 

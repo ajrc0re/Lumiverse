@@ -94,13 +94,13 @@ This is primarily useful when your macro has separate display-only and state-mut
 | `volatile` | `boolean` | Optional. Set `true` when the macro returns different output across calls with the same args (time, randomness, idle duration, etc.) so the display-regex cache doesn't store the result as static. |
 
 !!! note "Reading variables inside a handler"
-    If your handler reads `ctx.env.variables.local` (or `.global`/`.chat`), use `.get(key)` and `.has(key)`. Iteration (`.entries()`, `.keys()`, `for...of`) isn't recorded in the per-resolution dependency fingerprint, so the cached output may be stale longer than expected when those vars change.
+    Pull-model handlers receive `ctx.env.variables.local`, `.global`, and `.chat` as `Map<string, string>` snapshots. Read them with `.get(key)` and `.has(key)`. Pull handlers are evaluated again when the host resolves the template because their snapshot reads happen inside the worker. Changes to the maps affect only the invocation's copies.
 
 !!! note "When to set `volatile: true`"
     Set the flag when the handler's output isn't a pure function of its args and tracked env reads.
     **Needs the flag:** time based output (`Date.now()`, `new Date()`), random output (`Math.random()`), stateful side effects (read then write to a var, mutable internal counters), or external calls (HTTP, files, anything outside the env).
     **Doesn't need the flag (auto invalidates):** variable reads via `.get(key)` / `.has(key)` (the fingerprint records the dependency and the cache invalidates when that var changes), static fields on `env` (character, persona, scenario), and computed-from-tracked-inputs handlers (math, conditionals, string ops) where args evaluate through the same fingerprint mechanism so dependencies propagate.
-    Rule of thumb: if the handler only touches `ctx.args` and `env.variables.<scope>.get(...)`, leave the flag off. If it reaches for `Date`, `Math.random`, or mutates state, set it.
+    Set the flag for macros that reach for `Date`, `Math.random`, or mutate state.
 
 !!! note "Resolution limits"
     Macro resolution is guarded by a work budget rather than a fixed shallow nesting-depth cap. Deep finite macro chains can resolve beyond 1000 levels, but recursive/explosive expansion is halted with diagnostics. List-style generators and iteration helpers still cap generated/iterated item counts at 1000.
@@ -122,6 +122,21 @@ This is primarily useful when your macro has separate display-only and state-mut
 Set `opts.handlesOwnedSources: true` to exclusively resolve macro-bearing regex templates whose `owner_extension_identifier` matches your extension. These calls include `ctx.sourceOwner.extensionIdentifier` and receive the unmodified template. Return a string or a result object: the host uses its text verbatim without native evaluation or other interceptors. A missing result, thrown error, or timeout rejects the owned evaluation. Templates without macros skip dispatch; other templates retain normal chain behavior, which logs interceptor failures and continues.
 
 With this opt-in, stored messages on characters whose extension namespace has `display_owner: true` also remain verbatim for the extension's [display pipeline](../frontend-api/display-resolver.md#ownership).
+
+### Extension-owned preset evaluation
+
+Check `spindle.host.capabilities['owned-preset-evaluation-v1'] >= 1` before importing preset templates in a foreign macro dialect. Register a macro interceptor with `handlesOwnedSources: true` and save `prompt_owner: true` under `preset.metadata[manifest.identifier]`. The host rejects multiple owner claims. If the only owner is unavailable, the host rejects evaluation unless that namespace explicitly sets `prompt_owner_fallback: 'host'`.
+
+Preset blocks and supported preset prompt settings are sent to the owner using `phase: 'prompt'` and the source hints `prompt_source:preset_block` and `prompt_source:preset_setting`. Blocks can be dispatched even when empty or free of macros. Chat history and the dedicated World Info placement markers still use host assembly. Character system instructions, post-history instructions, and the author's note are available in the macro context for the owner to place explicitly. Prompt-target regex and configured message formatting can still affect the assembled request.
+
+| Field | Contents |
+|---|---|
+| `ctx.assemblyId` | Correlates calls for one assembly or preview batch. Token-count probes get a separate ID. |
+| `ctx.env.promptBlock` | Current block's `id`, `name`, `marker`, `role`, `position`, and `depth`, when evaluating a block. |
+| `ctx.env.extra.presetMetadata` | Preset metadata keyed by the owning extension's identifier, containing that extension's namespace. |
+| `ctx.env.extra.activatedWorldInfoEntries` | During assembly, selected entries after activation and budgeting, before native macro expansion. Entries moved to outlet-only placement report position `8`. |
+
+Loom previews, dry runs and token-count probes pass `ctx.commit === false`. Keep extension state changes behind this flag. Spindle's macro write guard rejects host mutations covered by the guard and keeps nested macro resolves in dry mode for owned preset calls. An owner must return a string or a result with a string `text`, including when the intended output is empty.
 
 ## Resolving Macros Programmatically
 

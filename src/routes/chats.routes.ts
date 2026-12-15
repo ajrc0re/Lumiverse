@@ -477,7 +477,7 @@ app.get("/:id", async (c) => {
   const userId = c.get("userId");
   const chat = await svc.getChatAsync(userId, c.req.param("id"));
   if (!chat) return c.json({ error: "Not found" }, 404);
-  const ownerCandidates = managerSvc.getEnabledExtensionIdentifiers();
+  const ownerCandidates = managerSvc.getEnabledExtensionIdentifiersForUser(userId);
   const character_display_owner = chat.character_id
     ? charactersSvc.getCharacterDisplayOwner(userId, chat.character_id, ownerCandidates)
     : null;
@@ -504,13 +504,13 @@ app.get("/:id/open", async (c) => {
     return new Map();
   });
   const characters = [...characterMap.values()];
-  const ownerCandidates = managerSvc.getEnabledExtensionIdentifiers();
+  const ownerCandidates = managerSvc.getEnabledExtensionIdentifiersForUser(userId);
   const character_display_owner = chat.character_id
     ? charactersSvc.getCharacterDisplayOwner(userId, chat.character_id, ownerCandidates)
     : null;
   return c.json({
     chat: { ...chat, character_display_owner },
-    messages: svc.listMessagesTail(userId, chat.id, limit, { light: true }),
+    messages: await svc.withChatImageDimensions(userId, svc.listMessagesTail(userId, chat.id, limit, { light: true })),
     characters,
   });
 });
@@ -873,18 +873,19 @@ app.get("/:chatId/messages", async (c) => {
       return c.json({ error: "beforeIndex and beforeId must identify a message boundary" }, 400);
     }
     const limit = Math.min(parsePagination(c.req.query("limit"), undefined).limit, 1000);
-    return c.json(await svc.listMessagesBefore(userId, chatId, { index, id }, limit, { light }));
+    const page = await svc.listMessagesBefore(userId, chatId, { index, id }, limit, { light });
+    return c.json(await svc.withChatImageDimensions(userId, page));
   }
 
   // tail=true fetches the last N messages efficiently (single index scan from end)
   if (c.req.query("tail") === "true") {
     const requestedLimit = parsePagination(c.req.query("limit"), undefined).limit;
     const limit = Math.min(requestedLimit, 1000);
-    return c.json(svc.listMessagesTail(userId, chatId, limit, { light }));
+    return c.json(await svc.withChatImageDimensions(userId, svc.listMessagesTail(userId, chatId, limit, { light })));
   }
 
   const pagination = parsePagination(c.req.query("limit"), c.req.query("offset"));
-  return c.json(svc.listMessages(userId, chatId, pagination, { light }));
+  return c.json(await svc.withChatImageDimensions(userId, svc.listMessages(userId, chatId, pagination, { light })));
 });
 
 app.get("/:chatId/messages/:id/position", (c) => {
@@ -906,6 +907,16 @@ app.get("/:chatId/messages/search", async (c) => {
   if (query.length > 500) return c.json({ error: "Search query is too long" }, 400);
 
   return c.json(svc.searchMessages(userId, chatId, query));
+});
+
+app.get("/:chatId/messages/:id", async (c) => {
+  const userId = c.get("userId");
+  const message = svc.getMessage(userId, c.req.param("id"));
+  if (!message || message.chat_id !== c.req.param("chatId")) {
+    return c.json({ error: "Message not found" }, 404);
+  }
+  await svc.withChatImageDimensions(userId, { data: [message] });
+  return c.json(message);
 });
 
 app.post("/:chatId/messages/bulk-hide", async (c) => {

@@ -181,6 +181,8 @@ export function flattenContentForDisplay(
 }
 
 export interface GenerationRequest {
+  /** Socket idle timeout for calls backed by a generation watchdog. */
+  providerIdleTimeoutMs?: number;
   /** Internal activity notification for streamed tool arguments; never serialized. */
   onResponseActivity?: () => void;
   /** Internal observer of the finalized outbound body; never serialized to a provider. */
@@ -212,6 +214,8 @@ export interface GenerationUsage {
 }
 
 export interface GenerationParameters {
+  /** Saved Z.ai setting. The provider applies it to eligible streaming requests. */
+  _zai_tool_stream?: boolean;
   /** Google/Vertex input media tokenization detail; not capture size or compression. */
   media_resolution?: "low" | "medium" | "high" | "unspecified"
     | "MEDIA_RESOLUTION_LOW" | "MEDIA_RESOLUTION_MEDIUM" | "MEDIA_RESOLUTION_HIGH" | "MEDIA_RESOLUTION_UNSPECIFIED";

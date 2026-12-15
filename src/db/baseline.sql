@@ -86,6 +86,7 @@ CREATE TABLE chat_chunks (
   message_count INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL, salience_score REAL DEFAULT NULL, emotional_tags TEXT DEFAULT NULL, entity_ids TEXT DEFAULT NULL, consolidation_id TEXT DEFAULT NULL, message_range_start INTEGER DEFAULT NULL, message_range_end INTEGER DEFAULT NULL, cortex_warmup_signature TEXT DEFAULT NULL, cortex_warmup_completed_at INTEGER DEFAULT NULL,
+  cortex_live_attempted INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
 );
 
@@ -1111,6 +1112,17 @@ CREATE TABLE world_books (
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 , user_id TEXT REFERENCES "user"(id) ON DELETE CASCADE, folder TEXT NOT NULL DEFAULT '');
 
+CREATE TABLE world_book_vector_retries (
+  entry_id TEXT PRIMARY KEY NOT NULL REFERENCES world_book_entries(id) ON DELETE CASCADE,
+  attempts INTEGER NOT NULL,
+  retry_at INTEGER
+);
+
+CREATE TRIGGER world_book_vector_retries_reset AFTER UPDATE OF vector_index_status ON world_book_entries
+WHEN OLD.vector_index_status = 'error' AND NEW.vector_index_status <> 'error' BEGIN
+  DELETE FROM world_book_vector_retries WHERE entry_id = NEW.id;
+END;
+
 CREATE INDEX idx_account_provider_account
   ON account(providerId, accountId);
 
@@ -1131,6 +1143,9 @@ CREATE INDEX idx_cc_chat_created_desc
   ON chat_chunks(chat_id, created_at DESC);
 
 CREATE INDEX idx_cc_chat_range ON chat_chunks(chat_id, message_range_start, message_range_end);
+
+CREATE INDEX idx_cc_cortex_live_pending ON chat_chunks(chat_id)
+  WHERE cortex_warmup_signature IS NULL AND cortex_live_attempted = 0;
 
 CREATE INDEX idx_cc_chat_salience ON chat_chunks(chat_id, salience_score DESC);
 

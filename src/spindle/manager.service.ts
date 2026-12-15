@@ -26,6 +26,7 @@ import {
 } from "fs";
 import { join, resolve, dirname, sep } from "path";
 import { getUserExtensionPath } from "../auth/provision";
+import { getFirstUserId } from "../auth/seed";
 import { spawnAsync, type SpawnAsyncResult } from "./spawn-async";
 import { normalizeSpindleHttpsUrl } from "./url-safety";
 import { bunCmd } from "../utils/bun-cmd";
@@ -39,6 +40,14 @@ import { NATIVE_RUNNER_PERMISSION } from "../shared/spindle-native-runners";
 import { validateNativeRunnerDeclarations } from "./native-runner-entry";
 
 export type InstallScope = "operator" | "user";
+
+/** Background RPC from a legacy operator install belongs to the instance owner. */
+export function getSharedRpcDefaultUserId(installScope: unknown, installedByUserId: string | null): string | null {
+  if (installScope === "user") return installedByUserId;
+  if (installScope === "operator" || installScope == null) return getFirstUserId();
+  return null;
+}
+
 type WidgetFrontendManifest = SpindleManifest & {
   entry_frontend_widget?: string;
 };
@@ -2136,11 +2145,13 @@ export async function getEnabledExtensions(): Promise<ExtensionInfo[]> {
   return Promise.all(rows.map(rowToExtensionInfo));
 }
 
-export function getEnabledExtensionIdentifiers(): string[] {
+export function getEnabledExtensionIdentifiersForUser(userId: string): string[] {
   const db = getDb();
   const rows = db
-    .query("SELECT identifier FROM extensions WHERE enabled = 1")
-    .all() as { identifier: string }[];
+    .query(`SELECT identifier FROM extensions
+            WHERE enabled = 1 AND (install_scope = 'operator' OR installed_by_user_id = ?)
+            ORDER BY identifier`)
+    .all(userId) as { identifier: string }[];
   return rows.map((r) => r.identifier);
 }
 

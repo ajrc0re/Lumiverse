@@ -1,6 +1,7 @@
 import { createOrganizationWriter } from '@/lib/connection-organization-writes'
 import { get as getApi } from '@/api/client'
 import { ORGANIZATION_KEYS, organizationEdits, type OrganizationSettingKey } from '../../../../src/shared/connection-organization-edits'
+import { INLINE_TOOL_ROUND_LIMIT_SETTING, isAccountInlineToolRoundLimit } from '../../../../src/shared/inline-tool-rounds'
 import type { StateCreator } from 'zustand'
 import type { AppStore, EnterToSendSettings, SettingsSlice, StartupSettings, ThemeConfig, ReasoningSettings, SettingsWriteSource, ToastPosition } from '@/types/store'
 import { settingsApi } from '@/api/settings'
@@ -137,6 +138,7 @@ export const DATA_KEYS: ReadonlySet<string> = new Set([
   // Reasoning / CoT settings
   'reasoningSettings',
   'unboundReasoningSettings',
+  INLINE_TOOL_ROUND_LIMIT_SETTING,
   'promptBias',
   'regenFeedback',
   'swipeGesturesEnabled',
@@ -197,6 +199,7 @@ function isValidSettingValue(key: string, value: unknown): boolean {
   if (key === 'landingPinFavorites') return typeof value === 'boolean'
   if (key === 'showComposerFormattingBar') return typeof value === 'boolean'
   if (key === 'greetingImagePosition') return value === 'top' || value === 'bottom'
+  if (key === INLINE_TOOL_ROUND_LIMIT_SETTING) return value === null || isAccountInlineToolRoundLimit(value)
   return true
 }
 
@@ -826,6 +829,7 @@ export const createSettingsSlice: StateCreator<AppStore, [], [], SettingsSlice> 
   },
   reasoningSettings: { ...REASONING_DEFAULTS },
   unboundReasoningSettings: null,
+  inlineToolMaxRounds: null,
   regenFeedback: {
     enabled: false,
     position: 'user',
@@ -1111,9 +1115,9 @@ export const createSettingsSlice: StateCreator<AppStore, [], [], SettingsSlice> 
       if (!automatic || get().fullSettingsLoaded) {
         persistKey(key as string, value, source)
         if (unboundReasoningSettings) persistKey('unboundReasoningSettings', unboundReasoningSettings, source)
-        // Persist a language selection before the app can be closed or opened
-        // on another device; the pending-settings bridge still covers failures.
-        if (key === 'uiLanguage' && source === 'user') {
+        // Persist language and completion sound choices promptly. The native
+        // desktop notification transport uses the saved sound preference.
+        if ((key === 'uiLanguage' || key === 'chatHeadsCompletionSoundEnabled') && source === 'user') {
           void flushSettingsNow().catch(() => {})
         }
       } else {

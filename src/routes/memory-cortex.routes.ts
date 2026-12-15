@@ -22,6 +22,8 @@ import * as decisionConnectionsSvc from "../services/decision-connections.servic
 import { withReadableApiKeyStatus } from "../services/connection-secret-status";
 import * as embeddingsSvc from "../services/embeddings.service";
 import * as memoryCortex from "../services/memory-cortex";
+import { getEntity } from "../services/memory-cortex/entity-graph";
+import { getCortexChunkEndLimit, hasCortexChunksWithinLag, hasCortexStartupMessages } from "../services/memory-cortex/message-lag";
 import { parsePagination } from "../services/pagination";
 import * as vectorizationQueue from "../services/vectorization-queue.service";
 import { ChatLinkError } from "../services/memory-cortex/vault";
@@ -196,7 +198,8 @@ function passiveWarmupPolicy(userId: string, chat: NonNullable<ReturnType<typeof
     cortex: !memoryCortex.isCortexEnabledForChat(config, chat.metadata) ? "cortex_disabled"
       : !config.autoWarmup ? "cortex_auto_warmup_disabled"
       : !vectorizationEnabled ? "chat_vectorization_disabled"
-      : !memoryCortex.hasCortexStartupMessages(chat.id, config.startupMessageLag) ? "cortex_startup_lag" : null,
+      : !hasCortexStartupMessages(chat.id, config.startupMessageLag) ? "cortex_startup_lag"
+      : getCortexChunkEndLimit(chat.id, config.recentMessageLag) === -1 ? "cortex_recent_lag" : null,
   };
 }
 
@@ -238,18 +241,6 @@ function buildCortexFreshnessSnapshot(
     rebuildSignature: memoryCortex.getCortexStructuralSignature(cortexConfig),
     sourceChunkCount: getChatChunkCount(chatId),
   };
-}
-
-function isCortexFresh(
-  chat: ReturnType<typeof getChat>,
-  snapshot: CortexFreshnessSnapshot,
-): boolean {
-  const stored = parseStoredCortexFreshness(chat);
-  if (!stored) return false;
-
-  return stored.ltcmConfigHash === snapshot.ltcmConfigHash
-    && stored.rebuildSignature === snapshot.rebuildSignature
-    && stored.sourceChunkCount === snapshot.sourceChunkCount;
 }
 
 function stampCortexFreshnessSnapshot(
@@ -408,9 +399,11 @@ function launchTrackedCortexRebuild(
     if (!memoryCortex.isCortexEnabledForChat(config, chat.metadata)) return "cortex_disabled";
     if (source === "warmup" && !config.autoWarmup) return "cortex_auto_warmup_disabled";
     if (!embeddingsSvc.isChatMemoryVectorizationEnabled(userId)) return "chat_vectorization_disabled";
-    if (source === "warmup" && !memoryCortex.hasCortexStartupMessages(chatId, config.startupMessageLag)) {
+    if (source === "warmup" && !hasCortexStartupMessages(chatId, config.startupMessageLag)) {
       return "cortex_startup_lag";
     }
+    const endLimit = getCortexChunkEndLimit(chatId, config.recentMessageLag);
+    if (endLimit !== null && !hasCortexChunksWithinLag(chatId, endLimit)) return "cortex_recent_lag";
     return null;
   };
 
@@ -448,7 +441,6 @@ function launchTrackedCortexRebuild(
           descriptionAliases,
           {
             resumable: source === "warmup",
-            warmupSignature: snapshot.rebuildSignature,
             signal: AbortSignal.any([abort.signal, laneSignal]),
           },
         ));
@@ -638,17 +630,13 @@ async function performChatWarmup(userId: string, chatId: string, force: boolean,
     cortex = { status: "skipped", reason: "cortex_auto_warmup_disabled" };
   } else if (!embeddingsSvc.isChatMemoryVectorizationEnabled(userId)) {
     cortex = { status: "skipped", reason: "chat_vectorization_disabled" };
-  } else if (!force && !memoryCortex.hasCortexStartupMessages(chatId, config.startupMessageLag)) {
+  } else if (!force && !hasCortexStartupMessages(chatId, config.startupMessageLag)) {
     cortex = { status: "skipped", reason: "cortex_startup_lag" };
   } else if (chatsSvc.isChatChunkRebuildInProgress(chatId)) {
     cortex = { status: "skipped", reason: "chunk_rebuild_in_progress" };
   } else if (!force && !chatMemoryFresh) {
     cortex = { status: "skipped", reason: "chat_memory_stale" };
   } else {
-    // Fast-path freshness check: the rebuild/ingestion in-progress probes are
-    // sync map lookups, and a stored cortex_rebuild_state stamp that still
-    // matches the current structural + LTCM signatures means we can short-
-    // circuit before touching the heavy usage-stats and coverage SQL.
     const rebuild = memoryCortex.getRebuildStatus(chatId);
     const ingestion = memoryCortex.getIngestionStatus(chatId);
 
@@ -658,62 +646,61 @@ async function performChatWarmup(userId: string, chatId: string, force: boolean,
       cortex = { status: "skipped", reason: "ingestion_in_progress" };
     } else {
       const snapshot = buildCortexFreshnessSnapshot(chatId, config, currentChatMemoryHash);
-      if (!force && isCortexFresh(freshChat, snapshot)) {
+      const endLimit = getCortexChunkEndLimit(chatId, config.recentMessageLag);
+      const coverage = memoryCortex.getCortexWarmupCoverage(chatId, snapshot.rebuildSignature, endLimit);
+      if (snapshot.sourceChunkCount === 0) {
+        cortex = { status: "skipped", reason: "no_chunks" };
+      } else if (coverage.totalChunks === 0) {
+        cortex = { status: "skipped", reason: "cortex_recent_lag" };
+      } else if (!force && coverage.pendingChunks === 0) {
+        stampCortexFreshnessSnapshot(userId, chatId, snapshot);
         cortex = { status: "skipped", reason: "already_ready" };
       } else {
         const sidecar = resolveCortexSidecarAdapter(userId, config);
         if (sidecar.unavailableReason) {
           cortex = { status: "skipped", reason: sidecar.unavailableReason };
-        } else if (snapshot.sourceChunkCount === 0) {
-          cortex = { status: "skipped", reason: "no_chunks" };
         } else {
-          const coverage = memoryCortex.getCortexWarmupCoverage(chatId, snapshot.rebuildSignature);
-          if (!force && coverage.pendingChunks === 0 && !coverage.requiresFullRebuild) {
-            stampCortexFreshnessSnapshot(userId, chatId, snapshot);
-            cortex = { status: "skipped", reason: "already_ready" };
+          const stored = parseStoredCortexFreshness(freshChat);
+          const nowSec = Math.floor(Date.now() / 1000);
+          const inCooldown = !force
+            && stored !== null
+            && stored.lastAttemptedAt > 0
+            && nowSec - stored.lastAttemptedAt < FULL_REBUILD_COOLDOWN_SEC;
+
+          if (inCooldown) {
+            cortex = { status: "skipped", reason: "rebuild_cooldown" };
           } else {
-            const stored = parseStoredCortexFreshness(freshChat);
-            const nowSec = Math.floor(Date.now() / 1000);
-            const inCooldown = !force
-              && stored !== null
-              && stored.lastAttemptedAt > 0
-              && nowSec - stored.lastAttemptedAt < FULL_REBUILD_COOLDOWN_SEC;
+            const bucket: CortexRebuildTriggerBucket = force
+              ? "manual_force"
+              : coverage.requiresFullRebuild
+                ? (stored && stored.rebuildSignature !== snapshot.rebuildSignature
+                    ? "signature_drift"
+                    : "chunks_recreated")
+                : "incremental_resume";
 
-            if (inCooldown) {
-              cortex = { status: "skipped", reason: "rebuild_cooldown" };
-            } else {
-              const bucket: CortexRebuildTriggerBucket = force
-                ? "manual_force"
-                : coverage.requiresFullRebuild
-                  ? (stored && stored.rebuildSignature !== snapshot.rebuildSignature
-                      ? "signature_drift"
-                      : "chunks_recreated")
-                  : "incremental_resume";
+            logCortexRebuildTrigger(chatId, bucket, {
+              totalChunks: coverage.totalChunks,
+              pendingChunks: coverage.pendingChunks,
+              completedChunks: coverage.completedChunks,
+              storedSignature: stored?.rebuildSignature ?? null,
+              currentSignature: snapshot.rebuildSignature,
+            });
 
-              logCortexRebuildTrigger(chatId, bucket, {
-                totalChunks: coverage.totalChunks,
-                pendingChunks: coverage.pendingChunks,
-                completedChunks: coverage.completedChunks,
-                storedSignature: stored?.rebuildSignature ?? null,
-                currentSignature: snapshot.rebuildSignature,
-              });
+            stampCortexRebuildAttempt(userId, chatId);
 
-              stampCortexRebuildAttempt(userId, chatId);
-
-              const { characterNames, descriptionAliases } = await resolveCortexParticipants(userId, freshChat);
-              startTrackedCortexRebuild({
-                userId,
-                chatId,
-                characterNames,
-                descriptionAliases,
-                generateRawFn: sidecar.generateRawFn,
-                sidecarConnectionId: sidecar.sidecarConnectionId,
-                snapshot,
-                timing,
-                ...(force ? {} : { source: "warmup" as const }),
-              });
-              cortex = { status: "started", reason: force ? "rebuild_started" : "warmup_started" };
-            }
+            const { characterNames, descriptionAliases } = await resolveCortexParticipants(userId, freshChat);
+            startTrackedCortexRebuild({
+              userId,
+              chatId,
+              characterNames,
+              descriptionAliases,
+              generateRawFn: sidecar.generateRawFn,
+              sidecarConnectionId: sidecar.sidecarConnectionId,
+              snapshot,
+              timing,
+              ...(force ? {} : { source: "warmup" as const }),
+            });
+            cortex = { status: "started", reason: force ? "rebuild_started" : "warmup_started" };
           }
         }
       }
@@ -1529,12 +1516,23 @@ app.post("/chats/:chatId/entities/bulk-delete", async (c) => {
   return c.json({ success: true, deletedCount });
 });
 
+/** GET /chats/:chatId/entities/needs-facts — Get entities needing fact extraction */
+app.get("/chats/:chatId/entities/needs-facts", (c) => {
+  const chatId = c.req.param("chatId");
+  const owned = ensureChatOwnership(c, chatId);
+  if (!owned.ok) return owned.response;
+  const threshold = parseFloat(c.req.query("threshold") || "0.45");
+  const entities = memoryCortex.getEntitiesNeedingFactExtraction(chatId, threshold, 20);
+  return c.json({ data: entities, total: entities.length });
+});
+
 /** GET /chats/:chatId/entities/:entityId — Get a single entity */
 app.get("/chats/:chatId/entities/:entityId", (c) => {
   const chatId = c.req.param("chatId");
   const owned = ensureChatOwnership(c, chatId);
   if (!owned.ok) return owned.response;
-  const entity = memoryCortex.findEntity(chatId, c.req.param("entityId"));
+  const entityId = c.req.param("entityId");
+  const entity = getEntity(entityId, chatId) ?? memoryCortex.findEntity(chatId, entityId);
   if (!entity) return c.json({ error: "Entity not found" }, 404);
   return c.json(entity);
 });
@@ -2265,6 +2263,11 @@ app.post("/chats/:chatId/rebuild", async (c) => {
     return c.json({ status: "skipped", reason: "chat_vectorization_disabled", chatId });
   }
 
+  const endLimit = getCortexChunkEndLimit(chatId, cortexConfig.recentMessageLag);
+  if (endLimit !== null && !hasCortexChunksWithinLag(chatId, endLimit)) {
+    return c.json({ status: "skipped", reason: "cortex_recent_lag", chatId });
+  }
+
   const { characterNames, descriptionAliases } = await resolveCortexParticipants(userId, chat);
   const sidecar = resolveCortexSidecarAdapter(userId, cortexConfig);
   if (sidecar.unavailableReason) {
@@ -2368,16 +2371,6 @@ app.get("/chats/:chatId/relations/all", (c) => {
   }));
 
   return c.json({ data: enriched, total: enriched.length });
-});
-
-/** GET /chats/:chatId/entities/needs-facts — Get entities needing fact extraction */
-app.get("/chats/:chatId/entities/needs-facts", (c) => {
-  const chatId = c.req.param("chatId");
-  const owned = ensureChatOwnership(c, chatId);
-  if (!owned.ok) return owned.response;
-  const threshold = parseFloat(c.req.query("threshold") || "0.45");
-  const entities = memoryCortex.getEntitiesNeedingFactExtraction(chatId, threshold, 20);
-  return c.json({ data: entities, total: entities.length });
 });
 
 // ─── Vaults ──────────────────────────────────────────────────

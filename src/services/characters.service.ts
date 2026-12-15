@@ -911,6 +911,7 @@ export function createCharacter(
 }
 
 export interface UpdateCharacterOptions {
+  preserveGalleryReferences?: boolean;
   /** Background enrichment must not reorder the character library. */
   preserveUpdatedAt?: boolean;
   /** Batched workflows publish one update after saving their changes. */
@@ -923,11 +924,32 @@ export function updateCharacter(
   return finishCharacterUpdate(userId, id, input, options, updateCharacterRowWithDb(getDb(), userId, id, input, options));
 }
 
+/** Update only the relevant extensions after checking their current value under the write lock. */
+export function updateCharacterExtensions(
+  userId: string,
+  id: string,
+  apply: (current: NonNullable<Character["extensions"]>) => NonNullable<Character["extensions"]> | undefined,
+): "updated" | "missing" | "conflict" {
+  const db = getDb();
+  const result = db.transaction(() => {
+    const character = getCharacter(userId, id);
+    if (!character) return null;
+    const extensions = apply(character.extensions ?? {});
+    if (!extensions) return false;
+    return { extensions, rows: updateCharacterRowWithDb(db, userId, id, { extensions }) };
+  }).immediate();
+  if (result === null) return "missing";
+  if (result === false) return "conflict";
+  finishCharacterUpdate(userId, id, { extensions: result.extensions }, {}, result.rows);
+  return "updated";
+}
+
 export async function updateCharacterAsync(
   userId: string, id: string, input: UpdateCharacterInput, options: UpdateCharacterOptions = {},
 ): Promise<Character | null> {
   const rows = await executeDatabaseOperation<{ before: any; after: any; changed: boolean } | null>({
     kind: "character-update", userId, id, input, preserveUpdatedAt: options.preserveUpdatedAt,
+    preserveGalleryReferences: options.preserveGalleryReferences,
   });
   if (!rows) return null;
   if (input.extensions !== undefined) {
@@ -1503,6 +1525,10 @@ async function runCharacterDeletionCascade(userId: string, id: string): Promise<
   const imageIds = collectCharacterImageIds(existing);
   const galleryRows = await readDatabaseRows<{ image_id: string }>("SELECT image_id FROM character_gallery WHERE user_id = ? AND character_id = ?", [userId, id]);
   for (const row of galleryRows) if (row.image_id) imageIds.add(row.image_id);
+  await imagesSvc.withImageDeletionGuard(userId, imageIds, () => finishCharacterDeletion(userId, id, existing, imageIds));
+}
+
+async function finishCharacterDeletion(userId: string, id: string, existing: Character, imageIds: Set<string>): Promise<void> {
   const referenced = await imagesSvc.findReferencedImageIdsAsync(userId, imageIds);
   const plan = await imagesSvc.imageDeletePlanAsync(userId, [...imageIds].filter((imageId) => !referenced.has(imageId)));
 
@@ -1569,8 +1595,5 @@ export async function resumePendingCharacterDeletions(): Promise<number> {
 }
 
 async function cleanupUnreferencedImageIdsAsync(userId: string, ids: Iterable<string>): Promise<void> {
-  const candidates = new Set([...ids].filter(Boolean));
-  if (candidates.size === 0) return;
-  const referenced = await imagesSvc.findReferencedImageIdsAsync(userId, candidates);
-  await imagesSvc.deleteImagesBulk(userId, [...candidates].filter((id) => !referenced.has(id)));
+  await imagesSvc.deleteImagesBulk(userId, ids, { onlyUnreferenced: true });
 }
