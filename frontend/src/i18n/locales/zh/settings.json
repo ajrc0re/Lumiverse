@@ -261,6 +261,8 @@
     "ignoredTagsClearAll": "全部清除",
     "ignoredTagsClearTitle": "清除所有忽略的标签？",
     "ignoredTagsClearMessage": "这将移除所有忽略的标签（{{count}} 个）。如果之后可能还需要，请先复制。",
+    "tagListShowAll": "显示全部（{{count}}）",
+    "tagListShowLess": "收起",
     "sttTitle": "语音转文字",
     "sttProvider": "提供商",
     "sttWebSpeech": "Web Speech API",

@@ -261,6 +261,8 @@
     "ignoredTagsClearAll": "Cancella tutto",
     "ignoredTagsClearTitle": "Cancellare tutti i tag ignorati?",
     "ignoredTagsClearMessage": "Verranno rimossi tutti i tag ignorati ({{count}}). Copiali prima se potrebbero servirti di nuovo.",
+    "tagListShowAll": "Mostra tutti ({{count}})",
+    "tagListShowLess": "Mostra meno",
     "sttTitle": "Speech-to-Text",
     "sttProvider": "Fornitore",
     "sttWebSpeech": "API Web Speech",

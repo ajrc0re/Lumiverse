@@ -345,6 +345,8 @@
     "ignoredTagsClearAll": "Tout effacer",
     "ignoredTagsClearTitle": "Effacer toutes les balises ignorées ?",
     "ignoredTagsClearMessage": "Cela retire toutes les balises ignorées ({{count}}). Copiez-les d'abord si vous risquez d'en avoir besoin.",
+    "tagListShowAll": "Tout afficher ({{count}})",
+    "tagListShowLess": "Afficher moins",
     "sttTitle": "Parole en texte",
     "sttProvider": "Fournisseur",
     "sttWebSpeech": "API Web Speech",

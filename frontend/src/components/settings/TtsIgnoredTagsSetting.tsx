@@ -4,6 +4,7 @@ import { Check, Copy, Plus, Trash2, X } from 'lucide-react'
 import ConfirmationModal from '@/components/shared/ConfirmationModal'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { normalizeTtsIgnoredTagName } from '@/lib/speechDetection'
+import CollapsibleTagList from './CollapsibleTagList'
 import styles from './VoiceSettings.module.css'
 
 export interface TtsIgnoredTagDraft {
@@ -180,22 +181,24 @@ export default function TtsIgnoredTagsSetting({ tags, onChange }: {
         {copyState === 'failed' && (
           <div className={styles.fieldError} role="alert">{t('voice.ignoredTagsCopyFailed')}</div>
         )}
-        <ul className={styles.tagChips} aria-label={t('voice.ignoredTags')}>
-          {tags.map((tag) => (
-            <li key={tag} className={styles.tagChip}>
-              <code>{tag}</code>
-              <button
-                type="button"
-                className={styles.tagChipRemove}
-                aria-label={t('voice.ignoredTagsRemove', { tag })}
-                title={t('voice.ignoredTagsRemove', { tag })}
-                onClick={() => remove(tag)}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
-            </li>
-          ))}
-        </ul>
+        <CollapsibleTagList count={tags.length}>
+          <ul className={styles.tagChips} aria-label={t('voice.ignoredTags')}>
+            {tags.map((tag) => (
+              <li key={tag} className={styles.tagChip}>
+                <code>{tag}</code>
+                <button
+                  type="button"
+                  className={styles.tagChipRemove}
+                  aria-label={t('voice.ignoredTagsRemove', { tag })}
+                  title={t('voice.ignoredTagsRemove', { tag })}
+                  onClick={() => remove(tag)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </CollapsibleTagList>
       </>)}
 
       {confirmingClear && (
